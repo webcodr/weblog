@@ -112,7 +112,7 @@ The rebuild generates new host keys. Your own `~/.ssh/known_hosts` entry and the
 ```yaml
 services:
   caddy:
-    image: caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     user: "1000:1000"
     read_only: true
@@ -608,6 +608,10 @@ MaxAuthTries 3
 LoginGraceTime 20
 ClientAliveInterval 300
 ClientAliveCountMax 2
+# Hybrid post-quantum key exchange only. ML-KEM needs OpenSSH 9.9+ (Debian 13
+# ships 10.x); sntrup761 stays for GitHub's ubuntu-24.04 runners (OpenSSH 9.6).
+# Drop sntrup761 once the deploy runner's OpenSSH supports ML-KEM.
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
 EOF
 cat > /etc/ssh/sshd_config.d/20-deploy.conf <<'EOF'
 Match User deploy
@@ -828,6 +832,14 @@ for family in -4 -6
 end
 ```
 
+Confirm post-quantum key exchange on both apex domains (needs OpenSSL 3.5+ on the workstation; the handshake must succeed and report the group):
+
+```fish
+for domain in webcodr.io webcodr.dev
+    openssl s_client -connect $domain:443 -servername $domain -groups X25519MLKEM768 </dev/null 2>&1 | string match -r 'Negotiated TLS1.3 group: X25519MLKEM768'
+end
+```
+
 Every command must succeed: apex requests must return 200, HTTP/3 must report version 3 with 200, and `www` must redirect to its matching apex with a final 200. These are manual gates: the loop's final exit status alone does not prove every request passed. Do not use `-k`; an `alt-svc` header is only an advertisement, not proof that UDP/443 works.
 
 - [ ] **Step 5: Reboot and repeat the public checks**
@@ -921,10 +933,12 @@ git commit -m "docs: describe the rebuilt production host and restricted deploy 
 - `ssh deploy@HOST id` is refused; `ssh deploy@HOST weblog-release current` works.
 - `ssh root@HOST` is refused; `ssh ops@HOST` works with key only.
 - `ssh ops@HOST 'sudo -n true'` succeeds in a fresh session, including after reboot.
+- `ssh -v ops@HOST true 2>&1 | string match 'kex: algorithm:*'` reports `mlkem768x25519-sha256` from the workstation; a deploy from GitHub Actions still connects (it negotiates `sntrup761x25519-sha512`), and `ssh -o KexAlgorithms=curve25519-sha256 ops@HOST true` is refused.
 - Container health is healthy via the loopback index endpoint; 8080 is not published.
 - Uploaded links are munged, activation/restoration reject links, and `/rsyncd-munged` does not exist inside Caddy.
 - Rehearsal proves activation-failure and smoke-failure rollback, protection of an old previous release, and no rollback on pruning failure.
 - Public TLS passes over IPv4 and IPv6 and `--http3-only` reports HTTP/3, before and after reboot.
+- `openssl s_client -groups X25519MLKEM768` negotiates `X25519MLKEM768` on both apex domains.
 - `nft list ruleset` shows the input policy `drop` with 22, 80, 443 open.
 - `systemctl status unattended-upgrades` is active and `/var/log/unattended-upgrades/` fills over the following week.
 - Dependabot still opens PRs for the Caddy image digest; merging one and running `git pull --ff-only && docker compose up -d --wait` as `ops` recreates the container.
