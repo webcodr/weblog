@@ -5,6 +5,6 @@ min_version = "2025.1.0"
 
 [tools]
 # "matching = extended" pulls hugo_extended_*, which CI has always used.
-"github:gohugoio/hugo" = { version = "0.165.0", matching = "extended", exe = "hugo" }
+"github:gohugoio/hugo" = { version = "0.172.3", matching = "extended" }
 node = "26.7.0"
 "npm:pagefind" = "1.5.2"
