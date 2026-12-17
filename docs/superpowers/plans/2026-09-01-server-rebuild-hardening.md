@@ -42,17 +42,26 @@
 
 The server is rebuilt in place, so everything that can be prepared in advance must be, and the outage is bounded by: snapshot, rebuild (about 2 minutes), bootstrap (about 5 minutes), restore of certificates and the last release, `docker compose up`. Realistic total: 15 to 30 minutes.
 
-Before the outage window, Task 0 copies off Caddy's ACME storage and the currently served release. Prepare and commit Tasks 1 to 2 and Task 4's provisioning files on an infrastructure branch; keep Task 3's workflow change on a separate branch until Task 8. Record the tested infrastructure commit for Task 5. Rehearse bootstrap, deploy confinement, failure recovery, and reboot on a disposable Debian 13 host before rebuilding production. Do not count writing or debugging scripts as part of the outage window.
+Before the outage window, freeze deploys (Task 0 Step 0) and keep them frozen until Task 8; a push or Dependabot merge in between would make the release backup stale or run the old workflow against the new host. Task 0 copies off Caddy's ACME storage and the currently served release, and its rsyncs are repeated right before the snapshot (Task 4 Step 1). Prepare and commit Tasks 1 to 2 and Task 4's provisioning files on an infrastructure branch; keep Task 3's workflow change on a separate branch until Task 8. Record the tested infrastructure commit for Task 5. Rehearse bootstrap, deploy confinement, failure recovery, and reboot on a disposable Debian 13 host before rebuilding production. Do not count writing or debugging scripts as part of the outage window.
 
 During the window: snapshot, rebuild with the Debian 13 image, run bootstrap, verify admin access, restore, start Caddy, verify externally over IPv4 and IPv6, reboot, and repeat the checks. Because the IP does not change, DNS needs no change. Do not declare the outage over based on a loopback-only check.
 
-After the window: rotate the GitHub `production` secrets to the new deploy identity, merge the workflow branch, run a deploy, decommission the snapshot after a few days.
+After the window: rotate the GitHub `production` secrets to the new deploy identity, merge the workflow branch, re-enable the deploy workflow, run a deploy, decommission the snapshot after a few days.
 
 ---
 
 ### Task 0: Back up state from the current server (before the outage)
 
 Run from your workstation in fish against the current host. Nothing here changes the running server. Keep backup storage private; if remote sudo requires a password, arrange and verify a narrowly scoped temporary backup method before starting rather than expecting rsync to supply a TTY.
+
+- [ ] **Step 0: Freeze deploys**
+
+```fish
+gh workflow disable deploy_production.yml
+gh workflow view deploy_production.yml # expect: State: disabled_manually
+```
+
+Pushes to `main` (including Dependabot merges) no longer deploy. The workflow stays disabled until Task 8 Step 1. Merging PRs in the meantime is fine; they ship with the first deploy through the new path.
 
 - [ ] **Step 1: Copy Caddy's ACME storage**
 
@@ -72,7 +81,7 @@ Use `sudo rsync` on the remote side if the files are owned by root (Caddy runs a
 ```fish
 set -l rel (ssh OLD_USER@HOST 'readlink ~/projects/weblog/site/current')
 if string match -rq '^releases/[0-9]{14}-[0-9a-f]{40}$' -- "$rel"
-    rsync -az "OLD_USER@HOST:~/projects/weblog/site/$rel/" ~/weblog-migration/release/
+    rsync -az --delete "OLD_USER@HOST:~/projects/weblog/site/$rel/" ~/weblog-migration/release/
     and string replace 'releases/' '' -- "$rel" > ~/weblog-migration/release-name
 else
     printf 'Unexpected current target: %s\n' "$rel" >&2
@@ -109,6 +118,8 @@ The rebuild generates new host keys. Your own `~/.ssh/known_hosts` entry and the
 
 - [ ] **Step 1: Replace the compose file**
 
+Keep the `image:` line from the current `docker-compose.yml`: Dependabot may have bumped the tag and digest since this plan was written, and copying the snapshot below would downgrade Caddy.
+
 ```yaml
 services:
   caddy:
@@ -120,6 +131,8 @@ services:
       - /tmp:size=64m,mode=1777
     cap_drop:
       - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
@@ -150,6 +163,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 10s
+      start_interval: 2s
 
 volumes:
   caddy_data:
@@ -161,10 +176,11 @@ networks:
 ```
 
 Notes:
-- `user: 1000:1000` works without `NET_BIND_SERVICE` because Docker sets `net.ipv4.ip_unprivileged_port_start=0` inside containers. Keep a fallback in mind: if Caddy logs `permission denied` on `:80`, add `sysctls: ["net.ipv4.ip_unprivileged_port_start=0"]`.
+- `cap_add: NET_BIND_SERVICE` must stay even though Caddy runs as uid 1000. The official image marks `/usr/bin/caddy` with the file capability `cap_net_bind_service=+ep`; if that capability is missing from the container's bounding set (as with a bare `cap_drop: ALL`), the kernel refuses to execute the binary (`exec /usr/bin/caddy: operation not permitted`). With `no-new-privileges` and a non-root user the process does not actually gain the capability; binding 80/443 works because Docker sets `net.ipv4.ip_unprivileged_port_start=0` inside containers. If Caddy logs `permission denied` on `:80`, add `sysctls: ["net.ipv4.ip_unprivileged_port_start=0"]`.
 - The healthcheck reads the current release over a dedicated HTTP listener. `wget --spider` follows redirects, so probing the automatic redirect on port 80 would incorrectly reach HTTPS for `127.0.0.1`, for which Caddy has no certificate.
 - `mem_limit: 384m` leaves headroom on a 2 GB host for the kernel, sshd, dockerd and page cache. Caddy for a static site idles at ~30 MB.
-- Named volumes are created owned by root. Task 6 fixes ownership before the first start, after `docker compose create`.
+- Named volumes are created owned by (remapped) root, and `docker compose create` copies the image's `/data/caddy` and `/config/caddy` directories into the empty volumes with root ownership. Task 6 fixes ownership recursively before the first start.
+- The healthcheck is informational and gates `docker compose up --wait`; plain Docker does not restart an unhealthy container.
 
 Append this block to `Caddyfile`, preserving the existing public sites and headers:
 
@@ -490,9 +506,10 @@ In the Hetzner console for the existing server:
 
 1. Create (or verify) a Cloud Firewall with inbound rules TCP 22, TCP 80, TCP 443, UDP 443, ICMP for both IPv4 and IPv6; outbound unrestricted. Restrict SSH sources only if both the operator and CI runners have permitted addresses; allowing only your workstation IP breaks GitHub-hosted deployments. Attach it before the outage and verify existing access.
 2. Before the outage, identify the SSH key selected when this server was originally created and verify that you still have its private half. Hetzner rebuilds reinject that original provisioning key; registering a new project key does not select it for this server's rebuild. Configure the workstation's SSH identity accordingly. If the original key is unavailable, prepare and rehearse a Hetzner rescue/key-installation procedure first; do not begin the rebuild assuming the current host's manually added keys will survive.
-3. Take a snapshot of the server. This is the rollback path; keep it until Task 8 is finished.
-4. Server → Rebuild → Debian 13. The server keeps its IPv4, IPv6 and firewall. Wait for the console to report it as running (about 2 minutes).
-5. Remove the stale host key locally: `ssh-keygen -R HOST` (and the IP if you connect by IP), then `ssh root@HOST` and accept the new fingerprint after comparing it with the one shown in the Hetzner console.
+3. Rerun Task 0 Steps 1 and 2 so the backups match what is served right now (rsync only transfers changes). Confirm the deploy workflow is still disabled.
+4. Take a snapshot of the server. This is the rollback path; keep it until Task 8 is finished.
+5. Server → Rebuild → Debian 13. The server keeps its IPv4, IPv6 and firewall. Wait for the console to report it as running (about 2 minutes).
+6. Remove the stale host key locally: `ssh-keygen -R HOST` (and the IP if you connect by IP), then `ssh root@HOST` and accept the new fingerprint after comparing it with the one shown in the Hetzner console.
 
 - [ ] **Step 2: Write `server/daemon.json`**
 
@@ -517,14 +534,17 @@ Notes:
 - `userland-proxy: false` publishes ports with iptables rules only, avoiding the `docker-proxy` process per port.
 - `icc: false` is harmless with one container and good hygiene for later.
 - `fixed-cidr-v6` gives the default bridge a ULA range so `enable_ipv6` networks work; published IPv6 ports are NATed from the host's public address.
+- With IPv6 enabled, Docker sets `net.ipv6.conf.all.forwarding=1`, and the kernel then ignores router advertisements. Hetzner normally configures IPv6 statically (gateway `fe80::1`), so this is harmless, but verify it during rehearsal and in Task 6 Step 5: `ip -6 route show default` must not say `proto ra`. Otherwise IPv6 dies when the learned route expires, long after the reboot check passed.
 
 - [ ] **Step 3: Write `server/nftables.conf`**
 
 ```
 #!/usr/sbin/nft -f
-flush ruleset
+# Replace only this table; Docker's iptables-nft tables stay untouched.
+table inet host
+delete table inet host
 
-table inet filter {
+table inet host {
   chain input {
     type filter hook input priority 0; policy drop;
     ct state established,related accept
@@ -545,7 +565,7 @@ table inet filter {
 }
 ```
 
-`flush ruleset` clears Docker's iptables-nft tables too. At boot nftables must load before Docker; bootstrap explicitly restarts Docker after applying the firewall. Do not reload this file while Docker is running without immediately restarting Docker and rechecking public connectivity. Avoid a global SSH connection-rate bucket: unauthenticated Internet traffic could consume it and deny operator/CI access. SSH remains key-only with `MaxAuthTries` and cloud source restrictions where feasible.
+The file creates, deletes and redefines only its own `inet host` table, so loading it never touches the tables Docker writes through iptables-nft, and `systemctl reload nftables` is safe while Docker runs. Never use `systemctl restart` or `stop nftables`: Debian's unit has `ExecStop=/usr/sbin/nft flush ruleset`, which also wipes Docker's NAT rules and takes the site offline until `systemctl restart docker`. Avoid a global SSH connection-rate bucket: unauthenticated Internet traffic could consume it and deny operator/CI access. SSH remains key-only with `MaxAuthTries` and cloud source restrictions where feasible.
 
 - [ ] **Step 4: Write `server/bootstrap.sh`**
 
@@ -559,9 +579,14 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ssh-keygen -l -f "${1:?usage: bootstrap.sh <ops-public-key-file>}" >/dev/null
 OPS_KEY=$(cat "$1")
 
+# Never stop at a debconf or conffile prompt during the outage window.
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
 apt-get update
-apt-get -y full-upgrade
-apt-get -y install ca-certificates curl gnupg git rsync nftables unattended-upgrades apt-listchanges sudo util-linux
+apt-get "${APT_OPTS[@]}" full-upgrade
+# python3 is required by rrsync.
+apt-get "${APT_OPTS[@]}" install ca-certificates curl gnupg git rsync python3 nftables unattended-upgrades apt-listchanges sudo util-linux
 
 # --- Docker CE ---
 install -m 0755 -d /etc/apt/keyrings
@@ -570,7 +595,17 @@ chmod a+r /etc/apt/keyrings/docker.asc
 # shellcheck disable=SC1091
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
 apt-get update
-apt-get -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+apt-get "${APT_OPTS[@]}" install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+# Hold Docker to the installed major version (e.g. "5:29"); unattended-upgrades
+# still installs its minor and patch releases. Bump majors deliberately by
+# editing this pin after checking the release notes (userns-remap, image store).
+DOCKER_MAJOR=$(dpkg-query -W -f='${Version}' docker-ce)
+DOCKER_MAJOR=${DOCKER_MAJOR%%.*}
+cat > /etc/apt/preferences.d/docker-major <<EOF
+Package: docker-ce docker-ce-cli docker-ce-rootless-extras
+Pin: version ${DOCKER_MAJOR}.*
+Pin-Priority: 990
+EOF
 install -m 0644 "$SCRIPT_DIR/daemon.json" /etc/docker/daemon.json
 dockerd --validate --config-file=/etc/docker/daemon.json
 systemctl enable docker
@@ -628,14 +663,19 @@ systemctl reload ssh
 install -m 0755 "$SCRIPT_DIR/nftables.conf" /etc/nftables.conf
 nft -c -f /etc/nftables.conf
 systemctl enable nftables
-systemctl restart nftables
-systemctl restart docker   # re-create Docker's chains after the ruleset load
+# Never "restart": ExecStop flushes the whole ruleset, including Docker's.
+if systemctl is-active --quiet nftables; then
+  systemctl reload nftables
+else
+  systemctl start nftables
+fi
 
 # --- automatic security updates ---
-cat > /etc/apt/apt.conf.d/50unattended-upgrades <<'EOF'
+# A separate file, so the package's own 50unattended-upgrades conffile stays
+# unmodified and can be upgraded without a conffile prompt. Its default
+# Debian and Debian-Security origins stay active; this list adds Docker.
+cat > /etc/apt/apt.conf.d/52weblog-unattended-upgrades <<'EOF'
 Unattended-Upgrade::Origins-Pattern {
-    "origin=Debian,codename=${distro_codename},label=Debian-Security";
-    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
     "origin=Docker,codename=${distro_codename}";
 };
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
@@ -663,12 +703,17 @@ kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
 kernel.unprivileged_bpf_disabled = 1
 EOF
+# UDP buffers for HTTP/3 (quic-go warns and underperforms below ~7.5 MB).
+cat > /etc/sysctl.d/91-quic.conf <<'EOF'
+net.core.rmem_max = 7500000
+net.core.wmem_max = 7500000
+EOF
 sysctl --system
 
 echo "bootstrap complete"
 ```
 
-Order of operations: upload the prepared `server/` directory to `/root/weblog-bootstrap/server/` before running bootstrap, as below. The script installs files relative to its own location, leaving `/opt/weblog` empty for a clean clone. The `Automatic-Reboot` setting is deliberate: `live-restore` covers compatible dockerd restarts, not host reboots. A kernel reboot at 04:30 causes downtime; the reboot rehearsal and Task 6 gate verify that the stack and firewall recover automatically.
+Order of operations: upload the prepared `server/` directory to `/root/weblog-bootstrap/server/` before running bootstrap, as below. The script installs files relative to its own location, leaving `/opt/weblog` empty for a clean clone. The `Automatic-Reboot` setting is deliberate: `live-restore` covers compatible dockerd restarts, not host reboots. A kernel reboot at 04:30 causes downtime; the reboot rehearsal and Task 6 gate verify that the stack and firewall recover automatically. Bootstrap runs noninteractively and keeps existing config files on conflicts (`--force-confold`), so it cannot stall on a prompt mid-outage. Because the firewall only replaces its own table, Docker does not need a restart after it is applied. Unattended upgrades now also take Debian point-release updates (the package default), not only security fixes, and Docker stays on its installed major version until the pin in `/etc/apt/preferences.d/docker-major` is changed.
 
 - [ ] **Step 5: Run it**
 
@@ -724,7 +769,7 @@ git checkout --detach TESTED_INFRA_COMMIT
 printf 'WEBLOG_SITE_DIR=/srv/weblog/site\n' > .env
 ```
 
-`/opt/weblog` is a plain checkout, read by `ops` only. The container never sees it; it only receives the Caddyfile and the site directory as mounts.
+`/opt/weblog` is a plain checkout owned by `ops`. The container never sees the checkout as a whole; it only receives the Caddyfile and the site directory as mounts. Keep the default world-readable permissions (directories 755, files 644): the container's remapped uid reads the Caddyfile as "other", so tightening the checkout to `ops` only would break Caddy's config mount.
 
 - [ ] **Step 2: Create the deploy key**
 
@@ -764,9 +809,11 @@ docker compose create
 MAPPED_UID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subuid) + 1000 ))
 MAPPED_GID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subgid) + 1000 ))
 for v in weblog_caddy_data weblog_caddy_config; do
-  sudo chown "$MAPPED_UID:$MAPPED_GID" "$(docker volume inspect -f '{{.Mountpoint}}' "$v")"
+  sudo chown -R "$MAPPED_UID:$MAPPED_GID" "$(docker volume inspect -f '{{.Mountpoint}}' "$v")"
 done
 ```
+
+The ownership change must be recursive: `docker compose create` has already copied the image's `/data/caddy` and `/config/caddy` into the empty volumes, owned by container root. Without `-R`, Caddy (uid 1000) cannot write certificates on a fresh host or `/config/caddy/autosave.json`.
 
 - [ ] **Step 2: Restore the certificate store and the last release**
 
@@ -779,9 +826,10 @@ rsync -az ~/weblog-migration/release/ ops@HOST:/home/ops/weblog-restore/release/
 scp ~/weblog-migration/release-name ops@HOST:/home/ops/weblog-restore/release-name
 ```
 
-On the server in Bash as `ops`. Stop immediately on any validation or restore failure; do not start Caddy with a partial restore:
+On the server in Bash as `ops`. Stop immediately on any validation or restore failure; do not start Caddy with a partial restore. The block runs in a child Bash so `set -e` aborts only the restore, not your interactive SSH session; check for `restore complete` at the end:
 
 ```bash
+bash <<'RESTORE'
 set -euo pipefail
 MAPPED_UID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subuid) + 1000 ))
 MAPPED_GID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subgid) + 1000 ))
@@ -796,6 +844,8 @@ sudo install -d -o deploy -g deploy "/srv/weblog/site/releases/$REL"
 sudo rsync -a --chown=deploy:deploy /home/ops/weblog-restore/release/ "/srv/weblog/site/releases/$REL/"
 sudo -u deploy weblog-release rollback "$REL"
 sudo rm -rf /home/ops/weblog-restore
+echo "restore complete"
+RESTORE
 ```
 
 The baseline passes the same name, index and symlink checks as later releases. Do not bypass a rejected symlink by manually setting `current`; rebuild the backup as regular files instead. CI later retains the five newest releases plus the current and saved previous targets if older.
@@ -806,7 +856,7 @@ On the server in Bash as `ops`:
 
 ```bash
 docker compose up -d --wait --wait-timeout 120
-docker compose logs --tail 100 caddy # expect: no "permission denied", certificates load from restored storage
+docker compose logs --tail 100 caddy # expect: no "permission denied", no "unable to autosave config", no "failed to sufficiently increase receive buffer size", certificates load from restored storage
 docker compose exec caddy id      # expect: uid=1000
 ps -o user,pid,cmd -C caddy       # expect: host user 101000 (or your mapped uid), not root
 docker compose exec caddy test ! -e /rsyncd-munged
@@ -851,9 +901,10 @@ ssh ops@HOST 'sudo -n systemctl reboot'
 # After the host returns, these must succeed without manually starting Docker or Caddy:
 ssh -o ConnectTimeout=10 ops@HOST 'sudo -n true && systemctl is-active docker nftables'
 ssh ops@HOST 'cd /opt/weblog && docker compose ps && sudo -n nft list ruleset'
+ssh ops@HOST 'ip -6 route show default' # expect: via fe80::1, not "proto ra"
 ```
 
-Wait for the container healthcheck to report healthy, then rerun **every Step 4 request**. Verify root SSH is still refused, the remapped UID remains correct, and the input-drop firewall and Docker publishing rules survived. Only now is the outage over. If these checks fail, keep the snapshot and backups, repair within the agreed window or rebuild from the snapshot; verify the old site's TLS and host key when rolling back.
+Wait for the container healthcheck to report healthy, then rerun **every Step 4 request**. Verify root SSH is still refused, the remapped UID remains correct, the IPv6 default route is static, and both the `inet host` input-drop table and Docker's publishing rules survived. Only now is the outage over. If these checks fail, keep the snapshot and backups, repair within the agreed window or rebuild from the snapshot; verify the old site's TLS and host key when rolling back.
 
 ### Task 7: Rotate the GitHub deploy secrets
 
@@ -867,7 +918,14 @@ The old private key in the previous `SSH_KEY` secret is now overwritten. The old
 
 ### Task 8: First deploy through the new path
 
-- [ ] **Step 1: Merge the tested infrastructure and Task 3 workflow branches** into `main`, coordinating the workflow/secrets transition so no old-protocol deployment is mistaken for a successful new deploy. The final push triggers the new workflow. On the server as `ops`, attach the infrastructure checkout to `main` after both merges:
+- [ ] **Step 1: Merge the tested infrastructure and Task 3 workflow branches** into `main` while the deploy workflow is still disabled (Task 0 Step 0), so no old-protocol run can start. Then re-enable it and trigger the first new-protocol deploy from the workstation:
+
+```fish
+gh workflow enable deploy_production.yml
+gh workflow run deploy_production.yml --ref main
+```
+
+On the server as `ops`, attach the infrastructure checkout to `main` after both merges:
 
 ```bash
 cd /opt/weblog
@@ -888,10 +946,10 @@ ssh ops@HOST 'ls -la /srv/weblog/site/releases; readlink /srv/weblog/site/curren
 ```fish
 set -l previous_release PREVIOUS_RELEASE_NAME
 set -l newest_release NEWEST_RELEASE_NAME
-ssh -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback $previous_release"
+ssh -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback $previous_release"
 curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
 curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.dev/ -o /dev/null -w '%{http_code}\n'
-ssh -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback $newest_release"
+ssh -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback $newest_release"
 curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
 curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.dev/ -o /dev/null -w '%{http_code}\n'
 ```
@@ -915,7 +973,7 @@ Expect HSTS, CSP, an `alt-svc: h3=` header, and no `server` header. Repeat Task 
 
 - [ ] **Step 1: Update the Deployment section**
 
-Replace the references to `~/projects/weblog/site` with `/srv/weblog/site`, document key-only `ops` with explicit passwordless sudo and `deploy` with a dash login shell plus forced commands, and state that uploads use `rrsync -wo -munge`. Document conditional rollback on activation/smoke failures, post-smoke pruning that protects the previous release, the loopback health endpoint, and the tested recovery gates. The compose stack lives at `/opt/weblog` on `main` after Task 8; infra changes are applied with `git pull --ff-only && docker compose up -d --wait` in the server's Bash session as `ops`. Remove the old one-time path-migration paragraph. Keep workstation examples in fish.
+Replace the references to `~/projects/weblog/site` with `/srv/weblog/site`, document key-only `ops` with explicit passwordless sudo and `deploy` with a dash login shell plus forced commands, and state that uploads use `rrsync -wo -munge`. Document conditional rollback on activation/smoke failures, post-smoke pruning that protects the previous release, the loopback health endpoint, and the tested recovery gates. The compose stack lives at `/opt/weblog` on `main` after Task 8; infra changes are applied with `git pull --ff-only && docker compose up -d --wait` in the server's Bash session as `ops`. Remove the old one-time path-migration paragraph, the note that the production login shell may be fish and that remote scripts must invoke `bash -s` (the deploy identity only runs forced commands now), and the statement that `docker-compose.yml` mounts `./site` (it mounts `WEBLOG_SITE_DIR` from `.env`). State that firewall changes are applied with `systemctl reload nftables`, never `restart`, and that Docker major upgrades require editing `/etc/apt/preferences.d/docker-major`. Keep workstation examples in fish.
 
 - [ ] **Step 2: Commit**
 
@@ -933,13 +991,16 @@ git commit -m "docs: describe the rebuilt production host and restricted deploy 
 - `ssh deploy@HOST id` is refused; `ssh deploy@HOST weblog-release current` works.
 - `ssh root@HOST` is refused; `ssh ops@HOST` works with key only.
 - `ssh ops@HOST 'sudo -n true'` succeeds in a fresh session, including after reboot.
-- `ssh -v ops@HOST true 2>&1 | string match 'kex: algorithm:*'` reports `mlkem768x25519-sha256` from the workstation; a deploy from GitHub Actions still connects (it negotiates `sntrup761x25519-sha512`), and `ssh -o KexAlgorithms=curve25519-sha256 ops@HOST true` is refused.
+- `ssh -v ops@HOST true 2>&1 | string match '*kex: algorithm:*'` reports `mlkem768x25519-sha256` from the workstation; a deploy from GitHub Actions still connects (it negotiates `sntrup761x25519-sha512`), and `ssh -o KexAlgorithms=curve25519-sha256 ops@HOST true` is refused.
 - Container health is healthy via the loopback index endpoint; 8080 is not published.
 - Uploaded links are munged, activation/restoration reject links, and `/rsyncd-munged` does not exist inside Caddy.
 - Rehearsal proves activation-failure and smoke-failure rollback, protection of an old previous release, and no rollback on pruning failure.
 - Public TLS passes over IPv4 and IPv6 and `--http3-only` reports HTTP/3, before and after reboot.
 - `openssl s_client -groups X25519MLKEM768` negotiates `X25519MLKEM768` on both apex domains.
-- `nft list ruleset` shows the input policy `drop` with 22, 80, 443 open.
+- `nft list ruleset` shows table `inet host` with input policy `drop` and 22, 80, 443 open, alongside Docker's own tables.
+- `ip -6 route show default` is static (`via fe80::1`), not `proto ra`, and Caddy's logs show no UDP receive-buffer warning.
+- `apt-cache policy docker-ce` shows the major-version pin at priority 990.
+- Recommended: an external uptime monitor on both apex domains, so a failed 04:30 automatic reboot is noticed.
 - `systemctl status unattended-upgrades` is active and `/var/log/unattended-upgrades/` fills over the following week.
 - Dependabot still opens PRs for the Caddy image digest; merging one and running `git pull --ff-only && docker compose up -d --wait` as `ops` recreates the container.
 
