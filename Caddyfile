@@ -1,3 +1,17 @@
+(tls_policy) {
+	# TLS 1.3 only: Go negotiates post-quantum key exchange only over TLS 1.3,
+	# so this removes the classic-only TLS 1.2 path. Very old clients
+	# (Android <= 9, legacy Java) can no longer connect.
+	# Hybrid post-quantum key exchange (X25519 + ML-KEM-768) for clients that
+	# support it, with classic fallbacks so older clients can still connect.
+	# The curves match Caddy's current defaults; writing them here keeps them
+	# in place even if those defaults change.
+	tls {
+		protocols tls1.3
+		curves x25519mlkem768 x25519 secp256r1
+	}
+}
+
 (security_headers) {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
@@ -39,17 +53,21 @@
 }
 
 webcodr.io {
+	import tls_policy
 	import site
 }
 
 www.webcodr.io {
+	import tls_policy
 	redir https://webcodr.io{uri} permanent
 }
 
 webcodr.dev {
+	import tls_policy
 	import site
 }
 
 www.webcodr.dev {
+	import tls_policy
 	redir https://webcodr.dev{uri} permanent
 }
