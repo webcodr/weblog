@@ -1,105 +1,85 @@
 # Server Rebuild and Container Hardening Plan
 
-> **For agentic workers:** Implement and verify this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Prepare Tasks 1 to 3 and Task 4's provisioning files before the outage. The operator performs the rebuild and server operations; an agent must not execute destructive remote steps without approval. The previous implementation was reverted; unchecked steps describe future work, not installed files.
+> **For agentic workers:** Implement and verify this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Prepare Tasks 1 to 4 and merge them to `main` while deploys are frozen (Task 0). The operator performs the rebuild and server operations; an agent must not execute destructive remote steps without approval.
 
-**Shell convention:** All workstation commands run in **fish**, including local Git and validation commands. Fences marked `bash` are server-side script contents or commands run in a Bash session on the Debian host, never pasted into the workstation shell. GitHub Actions `run:` blocks use the runner's Bash shell. Replace `HOST` and `OLD_USER` before running commands; do not paste angle-bracket placeholders as shell arguments.
+**Shell convention:** All workstation commands run in **fish**, including local Git and validation commands. Fences marked `bash` are server-side script contents or commands run in a Bash session on the Debian host. GitHub Actions `run:` blocks use the runner's Bash shell. Replace `HOST` and `OLD_USER` before running commands.
 
-**Goal:** Rebuild the production host from scratch on Debian 13 (Trixie) with a least-privilege layout: a rootful Docker daemon with remapped container identities, a Caddy container that is non-root, read-only and resource-limited, a restricted deploy identity, and automatic security updates.
+**Goal:** Rebuild the production host from scratch on Debian 13 (Trixie) with a simple, least-privilege layout: a non-root read-only resource-limited Caddy container, fixed host paths outside `$HOME`, a restricted deploy identity, and automatic security updates.
 
-**Architecture:** The existing Hetzner VM (2 vCPU, 2 GB RAM), reinstalled in place via the Hetzner "Rebuild" action so it keeps its IPv4 and IPv6 addresses and its cloud firewall attachment. Three Unix identities: `root` (console only), `ops` (admin, sudo, owns the compose stack at `/opt/weblog`), and `deploy` (no shell access beyond a forced command, owns `/srv/weblog/site`). Docker CE runs with user-namespace remapping so container root is an unprivileged host uid. Caddy runs as uid 1000 inside the container, on a read-only root filesystem, with named volumes for certificates. GitHub Actions rsyncs a release into `/srv/weblog/site/releases/` through `rrsync` and calls a whitelisted `weblog-release` command to activate or roll back.
+**Architecture:** The existing Hetzner VM (2 vCPU, 2 GB RAM) is reinstalled in place via Hetzner "Rebuild" so it keeps its IPv4/IPv6 addresses and Cloud Firewall attachment. Three Unix identities: `root` (console/rescue only), `ops` (admin, key-only, `NOPASSWD` sudo, owns `/opt/weblog`), and `deploy` (dash shell, forced SSH command only, owns `/srv/weblog/site`). Caddy runs in Docker CE as dedicated unprivileged UID/GID `10001:10001` (matching no host login user) on a read-only root filesystem, with `/var/lib/weblog/caddy/{data,config}` for ACME state. GitHub Actions rsyncs a release into `/srv/weblog/site/releases/` through `rrsync -wo -munge` and calls `weblog-release` to activate or roll back.
 
-**Tech Stack:** Debian 13 Trixie, Docker CE (docker.com apt repo, since Debian's own `docker.io` package lags), Docker Compose v2 plugin, Caddy 2.11 (alpine image, digest pinned), OpenSSH with forced commands, `rrsync`, nftables, `unattended-upgrades`, Hetzner Cloud Firewall.
+**Tech Stack:** Debian 13 Trixie, Docker CE + Compose v2 plugin, Caddy 2.11 (alpine image, digest pinned), OpenSSH (Debian 13 defaults include hybrid PQ key exchange), `rrsync`, `unattended-upgrades`, Hetzner Cloud Firewall.
 
 ---
 
 ## Decisions
 
-- **Debian 13 over Ubuntu 24.04.** Agreed. Debian's security team ships fixes for all of `main` with public advisories; Ubuntu's coverage for `universe` requires Pro. For a host that only runs SSH, Docker and Caddy, Debian is the smaller and better-maintained surface. Hetzner offers a Debian 13 image directly.
-- **Rootful Docker with `userns-remap` over rootless Docker.** Rootless Docker adds slirp4netns/pasta networking, complicates IPv6 and UDP (HTTP/3) port publishing, and gains little here because a single trusted image is run. User-namespace remapping delivers the core property (container root is not host root) with mature networking. Revisit rootless only if more services are added.
-- **Named volumes for `/data` and `/config`.** They hold the ACME account key and TLS private keys. The current `./../../caddy_data` relative path depends on the working-directory layout and silently creates an empty directory if it drifts, which triggers Let's Encrypt re-issuance and rate limits.
-- **Compose stack and site data live outside `$HOME`.** `/opt/weblog` for the git checkout (compose, Caddyfile), `/srv/weblog/site` for releases. Neither depends on which user runs `docker compose`.
-- **Forced SSH command for deploys.** A leaked `SSH_KEY` secret today means a full shell on the host. After this plan it means the ability to upload files into `releases/` and flip a symlink between validated release names, nothing else.
-- **Safe uploaded links.** Force `rrsync -wo -munge` on the server, reject symlinks when activating or restoring releases, and keep `/rsyncd-munged` absent inside the Caddy container. Caddy's document root is not a filesystem sandbox: an ordinary uploaded link to `/data` could otherwise expose TLS keys. A stolen deploy key can still replace/delete public content or fill its writable storage; it is not limited to new staging directories.
-- **Explicit admin authentication.** `ops` is key-only over SSH with a validated `NOPASSWD` sudo rule. This is intentional full administrator access (membership in `docker` is already root-equivalent). Keep root key login until a second `ops` session passes `sudo -n`; only then disable root SSH.
-- **In-place rebuild instead of a parallel VM.** New instances of this class are currently unavailable or markedly more expensive, so the existing server is reinstalled. This costs a planned outage (target under 30 minutes) but avoids any DNS change: the IP addresses stay, and the restored Caddy storage means no new certificate issuance at cutover. A snapshot taken right before the rebuild is the rollback path.
-- **Firewall in two layers.** Hetzner Cloud Firewall in front of the VM (allows 22, 80, 443 TCP and 443 UDP, ICMP) and host nftables. Docker's published ports bypass host filtering via the `DOCKER-USER` chain semantics, which is acceptable because only 80/443 are published, but the cloud firewall is the authoritative layer.
+- **Debian 13 over Ubuntu 24.04.** Smaller surface and full public security coverage in `main`; Hetzner provides a Debian 13 image directly.
+- **Simplified rootful Docker (no `userns-remap`, default `userland-proxy`).** Dropping `userns-remap` avoids disabling Docker 29's containerd image store and `subuid` volume math. Running Caddy as dedicated UID/GID `10001:10001` with `read_only: true`, `cap_drop: ALL`, `cap_add: NET_BIND_SERVICE`, `no-new-privileges: true`, and memory/CPU/PID limits keeps it non-root and isolated from `ops` (`1000`) and `deploy` (`1001`) while keeping Dependabot image-digest PRs and local `docker compose` parity.
+- **Fixed absolute bind mounts for Caddy state.** `/var/lib/weblog/caddy/{data,config}` (owned by `10001:10001`) eliminates the old `./../../caddy_data` path-drift risk. The paths have no defaults, so Compose refuses to start without `.env` instead of creating empty directories. This also avoids the `docker compose create` copy-up and `docker volume inspect` gymnastics of named volumes.
+- **Docker pinned to its installed major version.** `unattended-upgrades` installs minor and patch releases only. `live-restore` covers patch upgrades, not major ones, so majors are a deliberate step after reading the release notes.
+- **Hetzner Cloud Firewall as the single firewall layer.** Inbound TCP 22, TCP 80, TCP 443, UDP 443, and ICMPv4/v6 are enforced before packets reach the VM. Dropping host `nftables` avoids `iptables-nft` conflicts with Docker.
+- **Forced SSH command for deploys.** `weblog-deploy-shell` restricts the `deploy` key to `rrsync -wo -munge` inside `/srv/weblog/site/releases` and four `weblog-release` subcommands (`prepare`, `activate`, `rollback`, `current`). Symlinks are munged on upload and rejected on activation/restore, and `/rsyncd-munged` does not exist in the container.
+- **In-place rebuild with snapshot rollback.** A Hetzner snapshot taken right before rebuilding provides a ~2-minute rollback path, and keeping the IPs avoids any DNS change. Freezing `deploy_production.yml` in Task 0 lets all prep changes merge directly to `main` before the outage—no dual-branch juggling or detached HEAD.
 
 ## File Structure
 
-- Modify `docker-compose.yml`: non-root user, read-only rootfs, tmpfs, limits, log rotation, named volumes, env-driven site path.
-- Modify `Caddyfile`: add a container-loopback-only HTTP health endpoint that serves the current release's index without a redirect.
-- Create `.env.example`: documents `WEBLOG_SITE_DIR`.
-- Create `server/weblog-release`: server-side release activation and rollback script (installed to `/usr/local/bin/`).
-- Create `server/weblog-deploy-shell`: SSH forced-command dispatcher for the `deploy` user.
-- Create `server/daemon.json`: Docker daemon configuration.
-- Create `server/nftables.conf`: host firewall.
-- Create `server/bootstrap.sh`: idempotent host provisioning script (users, packages, Docker, firewall, sshd).
-- Modify `.github/workflows/deploy_production.yml`: use the restricted deploy protocol.
-- Modify `AGENTS.md`: update the Deployment section for the new paths and identities.
-- Modify `.gitignore`: add `.env`.
-
-## Cutover Strategy
-
-The server is rebuilt in place, so everything that can be prepared in advance must be, and the outage is bounded by: snapshot, rebuild (about 2 minutes), bootstrap (about 5 minutes), restore of certificates and the last release, `docker compose up`. Realistic total: 15 to 30 minutes.
-
-Before the outage window, Task 0 copies off Caddy's ACME storage and the currently served release. Prepare and commit Tasks 1 to 2 and Task 4's provisioning files on an infrastructure branch; keep Task 3's workflow change on a separate branch until Task 8. Record the tested infrastructure commit for Task 5. Rehearse bootstrap, deploy confinement, failure recovery, and reboot on a disposable Debian 13 host before rebuilding production. Do not count writing or debugging scripts as part of the outage window.
-
-During the window: snapshot, rebuild with the Debian 13 image, run bootstrap, verify admin access, restore, start Caddy, verify externally over IPv4 and IPv6, reboot, and repeat the checks. Because the IP does not change, DNS needs no change. Do not declare the outage over based on a loopback-only check.
-
-After the window: rotate the GitHub `production` secrets to the new deploy identity, merge the workflow branch, run a deploy, decommission the snapshot after a few days.
+- Modify `docker-compose.yml`: UID `10001:10001`, read-only rootfs, tmpfs, resource limits, log rotation, env-driven bind mounts, loopback healthcheck.
+- Modify `Caddyfile`: add container-loopback HTTP health endpoint on `127.0.0.1:8080`.
+- Create `.env.example`: documents `WEBLOG_SITE_DIR`, `CADDY_DATA_DIR`, `CADDY_CONFIG_DIR`.
+- Modify `.gitignore`: add `.env` and `.caddy/`.
+- Create `server/weblog-release`: server-side release management (`prepare`, `activate`, `rollback`, `current`).
+- Create `server/weblog-deploy-shell`: SSH forced-command dispatcher for `deploy`.
+- Create `server/daemon.json`: minimal Docker daemon config.
+- Create `server/bootstrap.sh`: idempotent host provisioning script.
+- Modify `.github/workflows/deploy_production.yml`: restricted deploy protocol.
+- Modify `AGENTS.md`: document the rebuilt host layout.
 
 ---
 
-### Task 0: Back up state from the current server (before the outage)
+### Task 0: Freeze deploys and back up current state (before the outage)
 
-Run from your workstation in fish against the current host. Nothing here changes the running server. Keep backup storage private; if remote sudo requires a password, arrange and verify a narrowly scoped temporary backup method before starting rather than expecting rsync to supply a TTY.
+Run from your workstation in fish against the current host. Keep backup storage private; if remote `sudo` requires a password, arrange temporary access before starting rather than expecting `rsync` to prompt on a TTY.
 
-- [ ] **Step 1: Copy Caddy's ACME storage**
+- [ ] **Step 1: Freeze deploys**
 
-The compose file mounts `~/caddy_data` at `/data`. It holds the ACME account key and the four certificates. Restoring it means zero certificate issuance at cutover and no Let's Encrypt rate-limit exposure.
+```fish
+gh workflow disable deploy_production.yml
+gh workflow view deploy_production.yml # expect: State: disabled_manually
+```
+
+Stays disabled until Task 7 Step 2.
+
+- [ ] **Step 2: Back up Caddy's ACME storage and the current release**
 
 ```fish
 mkdir -p -m 700 ~/weblog-migration
 chmod 700 ~/weblog-migration
-rsync -az --rsync-path="sudo rsync" OLD_USER@HOST:~/caddy_data/ ~/weblog-migration/caddy_data/
+rsync -az --delete --rsync-path="sudo rsync" OLD_USER@HOST:~/caddy_data/ ~/weblog-migration/caddy_data/
 chmod -R go-rwx ~/weblog-migration/caddy_data
-```
 
-Use `sudo rsync` on the remote side if the files are owned by root (Caddy runs as root in the old setup). Treat this directory like a private key: delete it after the migration.
-
-- [ ] **Step 2: Copy the currently served release**
-
-```fish
 set -l rel (ssh OLD_USER@HOST 'readlink ~/projects/weblog/site/current')
 if string match -rq '^releases/[0-9]{14}-[0-9a-f]{40}$' -- "$rel"
-    rsync -az "OLD_USER@HOST:~/projects/weblog/site/$rel/" ~/weblog-migration/release/
+    rsync -az --delete "OLD_USER@HOST:~/projects/weblog/site/$rel/" ~/weblog-migration/release/
     and string replace 'releases/' '' -- "$rel" > ~/weblog-migration/release-name
 else
     printf 'Unexpected current target: %s\n' "$rel" >&2
 end
 ```
 
-Restoring this instead of a placeholder means the real site is back the moment Caddy starts, and CI does not have to run before the outage ends.
+Treat `~/weblog-migration/caddy_data` like a private key and delete it after migration.
 
-- [ ] **Step 3: Note what else lives on the server**
+- [ ] **Step 3: Check for anything else on the host**
 
 ```fish
 ssh OLD_USER@HOST 'ls ~ /opt /srv /etc/cron.d 2>/dev/null; crontab -l 2>/dev/null; docker ps -a'
 ```
 
-Anything beyond the weblog stack must be either backed up now or consciously abandoned. The rebuild wipes the disk.
-
-- [ ] **Step 4: Record the current SSH host key fingerprint**
-
-```fish
-ssh-keyscan -t ed25519 HOST > ~/weblog-migration/old_known_hosts
-```
-
-The rebuild generates new host keys. Your own `~/.ssh/known_hosts` entry and the `SSH_KNOWN_HOSTS` GitHub secret both need replacing afterwards (Task 7).
+Anything beyond the weblog stack must be backed up now or consciously abandoned.
 
 ---
 
-### Task 1: Harden `docker-compose.yml`
+### Task 1: Harden `docker-compose.yml` and `Caddyfile`
 
 **Files:**
 - Modify: `docker-compose.yml`
@@ -107,19 +87,23 @@ The rebuild generates new host keys. Your own `~/.ssh/known_hosts` entry and the
 - Create: `.env.example`
 - Modify: `.gitignore`
 
-- [ ] **Step 1: Replace the compose file**
+- [ ] **Step 1: Update `docker-compose.yml`**
+
+Keep the `image:` line from the current `docker-compose.yml` if Dependabot has bumped it since this plan was written.
 
 ```yaml
 services:
   caddy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
-    user: "1000:1000"
+    user: "10001:10001"
     read_only: true
     tmpfs:
       - /tmp:size=64m,mode=1777
     cap_drop:
       - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
     pids_limit: 256
@@ -140,9 +124,9 @@ services:
       XDG_CONFIG_HOME: /config
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ${WEBLOG_SITE_DIR:-./site}:/srv:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - ${WEBLOG_SITE_DIR:?set it in .env}:/srv:ro
+      - ${CADDY_DATA_DIR:?set it in .env}:/data
+      - ${CADDY_CONFIG_DIR:?set it in .env}:/config
     networks:
       - caddy
     healthcheck:
@@ -150,10 +134,8 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-
-volumes:
-  caddy_data:
-  caddy_config:
+      start_period: 10s
+      start_interval: 2s
 
 networks:
   caddy:
@@ -161,46 +143,48 @@ networks:
 ```
 
 Notes:
-- `user: 1000:1000` works without `NET_BIND_SERVICE` because Docker sets `net.ipv4.ip_unprivileged_port_start=0` inside containers. Keep a fallback in mind: if Caddy logs `permission denied` on `:80`, add `sysctls: ["net.ipv4.ip_unprivileged_port_start=0"]`.
-- The healthcheck reads the current release over a dedicated HTTP listener. `wget --spider` follows redirects, so probing the automatic redirect on port 80 would incorrectly reach HTTPS for `127.0.0.1`, for which Caddy has no certificate.
-- `mem_limit: 384m` leaves headroom on a 2 GB host for the kernel, sshd, dockerd and page cache. Caddy for a static site idles at ~30 MB.
-- Named volumes are created owned by root. Task 6 fixes ownership before the first start, after `docker compose create`.
+- `cap_add: NET_BIND_SERVICE` must stay even though Caddy runs as UID `10001`: the official image sets `cap_net_bind_service=+ep` on `/usr/bin/caddy`, and the kernel refuses to exec it (`operation not permitted`) if that capability is absent from the bounding set. With `no-new-privileges` and a non-root user, binding 80/443 works via Docker's `net.ipv4.ip_unprivileged_port_start=0`.
+- UID/GID `10001:10001` does not overlap with `ops` (`1000`) or `deploy` (`1001`).
 
-Append this block to `Caddyfile`, preserving the existing public sites and headers:
+- [ ] **Step 2: Append loopback health listener to `Caddyfile`**
 
 ```caddyfile
 http://127.0.0.1:8080 {
-    bind 127.0.0.1
-    root * /srv/current
-    file_server
+	bind 127.0.0.1
+	root * /srv/current
+	file_server
 }
 ```
 
-Port 8080 must not be published by Compose or opened in either firewall. The loopback probe establishes local HTTP and index readability; external TLS and protocol checks remain separate gates in Task 6.
+Port 8080 is never published by Compose or opened in the Cloud Firewall.
 
-- [ ] **Step 2: Add `.env.example`**
+- [ ] **Step 3: Add `.env.example` and update `.gitignore`**
 
+`.env.example`:
 ```
-# Absolute path of the directory containing releases/ and the current symlink.
 WEBLOG_SITE_DIR=/srv/weblog/site
+CADDY_DATA_DIR=/var/lib/weblog/caddy/data
+CADDY_CONFIG_DIR=/var/lib/weblog/caddy/config
 ```
 
-- [ ] **Step 3: Add `.env` to `.gitignore`**
+Add `.env` and `.caddy/` to `.gitignore`.
+
+Compose needs a `.env` everywhere, including locally. To run the stack on the workstation, point it at local directories and make the state directories writable for UID `10001`:
+
+```fish
+printf '%s\n' WEBLOG_SITE_DIR=./site CADDY_DATA_DIR=./.caddy/data CADDY_CONFIG_DIR=./.caddy/config > .env
+mkdir -p .caddy/data .caddy/config
+sudo chown -R 10001:10001 .caddy
+```
 
 - [ ] **Step 4: Validate**
 
 ```fish
-docker compose config
+docker compose --env-file .env.example config   # expect: exit 0, the three production paths
+docker compose --env-file /dev/null config      # expect: error "set it in .env"
 ```
 
-Expected: exit code 0, volume source resolves to `./site` locally and to `/srv/weblog/site` when `.env` is present.
-
-- [ ] **Step 5: Commit**
-
-```fish
-git add docker-compose.yml Caddyfile .env.example .gitignore
-git commit -m "build: run caddy non-root, read-only and resource-limited"
-```
+---
 
 ### Task 2: Server-side deploy scripts
 
@@ -210,8 +194,6 @@ git commit -m "build: run caddy non-root, read-only and resource-limited"
 
 - [ ] **Step 1: Write `server/weblog-release`**
 
-This script is the only thing the deploy key can execute besides rsync. It validates names and argument counts. Release operations share a lock; CI's existing concurrency group serializes the complete upload/activate/smoke/prune transaction. Do not run manual deployments concurrently with CI.
-
 ```bash
 #!/usr/bin/env bash
 # weblog-release: manage releases in /srv/weblog/site
@@ -219,8 +201,6 @@ This script is the only thing the deploy key can execute besides rsync. It valid
 #   weblog-release prepare  <tmp-name>
 #   weblog-release activate <tmp-name> <release-name>
 #   weblog-release rollback <release-name>
-#   weblog-release rollback-if-current <expected-name> <previous-name>
-#   weblog-release prune <expected-current-name> <previous-name>
 #   weblog-release current
 set -euo pipefail
 
@@ -232,16 +212,20 @@ TMP_RE='^\.[0-9]{14}-[0-9a-f]{40}\.[0-9]+\.tmp$'
 die() { echo "weblog-release: $*" >&2; exit 1; }
 check() { [[ "$2" =~ $1 ]] || die "invalid name: $2"; }
 
+[ "$(id -un)" = "deploy" ] || die "must run as deploy"
+
 cd "$SITE_DIR"
 exec 9>.release.lock
 flock -x 9
 mkdir -p releases
 
 validate_release() {
-  local target=$1 links
+  local target=$1 links unreadable
   test -d "releases/$target" && test ! -L "releases/$target" || die "not a release directory"
   links=$(find "releases/$target" -type l -print -quit) || die "cannot inspect release"
   [ -z "$links" ] || die "release contains symlinks"
+  unreadable=$(find "releases/$target" \( -type d ! -perm -0005 -o -type f ! -perm -0004 \) -print -quit) || die "cannot inspect release permissions"
+  [ -z "$unreadable" ] || die "release contains non-world-readable paths"
   test -f "releases/$target/index.html" || die "releases/$target has no index.html"
 }
 
@@ -253,19 +237,34 @@ flip() {
   [ "$(readlink current)" = "releases/$target" ] || die "symlink flip failed"
 }
 
+prune_old() {
+  local keep_a=$1 keep_b=${2:-} candidates count=0 name
+  candidates=$(find releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -rn)
+  while read -r _ name; do
+    [[ "$name" =~ $RELEASE_RE ]] || continue
+    count=$((count + 1))
+    if [ "$count" -le "$KEEP" ] || [ "$name" = "$keep_a" ] || [ "$name" = "$keep_b" ]; then
+      continue
+    fi
+    rm -rf -- "releases/$name"
+  done <<< "$candidates"
+}
+
 case "${1:-}" in
   prepare)
     [ "$#" -eq 2 ] || die "usage: prepare <tmp-name>"
-    check "$TMP_RE" "${2:-}"
+    check "$TMP_RE" "$2"
     find releases -mindepth 1 -maxdepth 1 -name '.*.tmp' -exec rm -rf {} +
     mkdir -p "releases/$2"
     ;;
   activate)
     [ "$#" -eq 3 ] || die "usage: activate <tmp-name> <release-name>"
-    check "$TMP_RE" "${2:-}"
-    check "$RELEASE_RE" "${3:-}"
+    check "$TMP_RE" "$2"
+    check "$RELEASE_RE" "$3"
     validate_release "$2"
-    if [ -e "releases/$3" ]; then
+    prev=$(readlink current 2>/dev/null || true)
+    prev_name=${prev#releases/}
+    if [ -e "releases/$3" ] || [ -L "releases/$3" ]; then
       validate_release "$3"
       rm -rf "releases/$2"
     else
@@ -273,43 +272,15 @@ case "${1:-}" in
     fi
     touch "releases/$3"
     flip "$3"
+    # The release is already live here: a cleanup error must not fail the deploy.
+    prune_old "$3" "$prev_name" || echo "weblog-release: prune failed" >&2
     echo "activated $3"
     ;;
   rollback)
     [ "$#" -eq 2 ] || die "usage: rollback <release-name>"
-    check "$RELEASE_RE" "${2:-}"
+    check "$RELEASE_RE" "$2"
     flip "$2"
     echo "rolled back to $2"
-    ;;
-  rollback-if-current)
-    [ "$#" -eq 3 ] || die "usage: rollback-if-current <expected-name> <previous-name>"
-    check "$RELEASE_RE" "$2"
-    check "$RELEASE_RE" "$3"
-    if [ "$(readlink current)" = "releases/$2" ]; then
-      flip "$3"
-      echo "rolled back to $3"
-    else
-      echo "current changed or activation did not happen; not rolling back"
-    fi
-    ;;
-  prune)
-    [ "$#" -eq 3 ] || die "usage: prune <expected-current-name> <previous-name>"
-    check "$RELEASE_RE" "$2"
-    check "$RELEASE_RE" "$3"
-    [ "$(readlink current)" = "releases/$2" ] || die "current changed; not pruning"
-    validate_release "$2"
-    validate_release "$3"
-    # Keep the five newest releases plus current/previous if either is older.
-    candidates=$(find releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' | sort -rn)
-    count=0
-    while read -r _ name; do
-      [[ "$name" =~ $RELEASE_RE ]] || continue
-      count=$((count + 1))
-      if [ "$count" -le "$KEEP" ] || [ "$name" = "$2" ] || [ "$name" = "$3" ]; then
-        continue
-      fi
-      rm -rf -- "releases/$name"
-    done <<< "$candidates"
     ;;
   current)
     [ "$#" -eq 1 ] || die "usage: current"
@@ -326,8 +297,6 @@ esac
 ```
 
 - [ ] **Step 2: Write `server/weblog-deploy-shell`**
-
-Installed as the forced command for the deploy key. It allows exactly two things: an rsync server confined to `releases/`, and `weblog-release` subcommands.
 
 ```bash
 #!/usr/bin/env bash
@@ -349,34 +318,14 @@ case "$cmd" in
 esac
 ```
 
-Notes:
-- `rrsync -wo` disallows rsync downloads; the public site is still readable over HTTP. `-munge` forces uploaded links to point below `/rsyncd-munged/`, which must not exist inside the container. This also protects against links uploaded into an already-active release, after activation validation. Trixie's rsync supports both options; verify them during rehearsal.
-- `set -f` disables glob expansion before splitting the subcommand. `weblog-release` then validates argument counts and names; nothing uses `eval`.
-- The account's login shell must be `/bin/dash`, not `nologin` (which prevents `ForceCommand` from running) or Bash (which can read SSH startup files before the dispatcher).
+---
 
-- [ ] **Step 3: Lint**
-
-Run on the workstation with ShellCheck installed and selected in the local tool environment:
-
-```fish
-shellcheck server/weblog-release server/weblog-deploy-shell
-```
-
-- [ ] **Step 4: Commit**
-
-```fish
-git add server/
-git commit -m "ops: add restricted release and deploy-shell scripts"
-```
-
-### Task 3: Update the GitHub Actions workflow
+### Task 3: Update `.github/workflows/deploy_production.yml`
 
 **Files:**
 - Modify: `.github/workflows/deploy_production.yml`
 
-- [ ] **Step 1: Change release path variables to bare names**
-
-The server script expects names, not `releases/`-prefixed paths.
+- [ ] **Step 1: Switch release env vars to bare names**
 
 ```yaml
       - name: Compute release names
@@ -386,7 +335,7 @@ The server script expects names, not `releases/`-prefixed paths.
           echo "TEMP_RELEASE=.${TIMESTAMP}-${{ github.sha }}.${{ github.run_id }}.tmp" >> "$GITHUB_ENV"
 ```
 
-- [ ] **Step 2: Replace the three remote steps and the rollback**
+- [ ] **Step 2: Replace the remote deploy and rollback steps**
 
 ```yaml
       - name: Prepare remote release directory
@@ -413,9 +362,6 @@ The server script expects names, not `releases/`-prefixed paths.
           PREVIOUS=$(ssh -i ~/.ssh/deploy_key "$REMOTE" "weblog-release current")
           if [[ "$PREVIOUS" =~ ^releases/[0-9]{14}-[0-9a-f]{40}$ ]]; then
             echo "PREVIOUS_RELEASE=${PREVIOUS#releases/}" >> "$GITHUB_ENV"
-          else
-            echo "missing or invalid previous release; restore a baseline before deploying" >&2
-            exit 1
           fi
           ssh -i ~/.ssh/deploy_key "$REMOTE" "weblog-release activate $TEMP_RELEASE $RELEASE"
 
@@ -425,131 +371,42 @@ The server script expects names, not `releases/`-prefixed paths.
           curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ >/dev/null
           curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.dev/ >/dev/null
 
-      - name: Prune releases after successful smoke test
-        env:
-          SSH_HOST: ${{ secrets.SSH_HOST }}
-          SSH_USERNAME: ${{ secrets.SSH_USERNAME }}
-        run: |
-          ssh -i ~/.ssh/deploy_key "${SSH_USERNAME}@${SSH_HOST}" "weblog-release prune $RELEASE $PREVIOUS_RELEASE"
-
       - name: Roll back to previous release
         if: ${{ failure() && (steps.activate.outcome == 'failure' || steps.smoke.outcome == 'failure') && env.PREVIOUS_RELEASE != '' }}
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USERNAME: ${{ secrets.SSH_USERNAME }}
         run: |
-          ssh -i ~/.ssh/deploy_key "${SSH_USERNAME}@${SSH_HOST}" "weblog-release rollback-if-current $RELEASE $PREVIOUS_RELEASE"
+          ssh -i ~/.ssh/deploy_key "${SSH_USERNAME}@${SSH_HOST}" "weblog-release rollback $PREVIOUS_RELEASE"
           curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ >/dev/null
           curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.dev/ >/dev/null
 ```
 
-Note the rsync destination is relative (`${TEMP_RELEASE}/`), which `rrsync` resolves inside `/srv/weblog/site/releases`.
+Rollback also covers a failed `activate` step, because the SSH connection can drop after `current` was switched. If the switch never happened, rolling back to the previous release changes nothing.
 
-Activation does no pruning and touches the directory before flipping `current`. Its only post-flip operations are verification/reporting; an SSH failure can still occur after the flip, so recovery handles both activation and smoke failures. `rollback-if-current` compares and flips under the release lock, leaving an unrelated current release alone. Pruning happens only after smoke success and protects the saved previous target even after a manual rollback to an old release. A pruning failure fails the job but does not revert healthy content. Network outages or cancelled jobs still require operator reconciliation of `current`; do not claim rollback succeeded unless the recovery command and checks succeeded.
+Keep `permissions: {}`, pinned actions, `concurrency`, SSH key setup (`umask 077`), `known_hosts`, and key cleanup unchanged.
 
-The restored baseline is required before the first CI deploy. Keep runner smoke checks portable; the workstation's explicit IPv4/IPv6/HTTP/3 cutover checks in Task 6 are mandatory and must not be replaced by a runner that lacks IPv6 connectivity.
+---
 
-- [ ] **Step 3: Keep everything else**
-
-`permissions: {}`, pinned actions, `concurrency`, the SSH key setup with `umask 077`, `known_hosts` from a secret, and the key cleanup step stay as they are.
-
-- [ ] **Step 4: Commit on a branch, do not merge yet**
-
-The workflow only works against the new server. Merge it in Task 8 as part of the cutover.
-
-- [ ] **Step 5: Rehearse security and failure recovery before the outage**
-
-Use a disposable Debian 13 host running the prepared infrastructure commit and the same pinned Caddy image. Exercise a copy of this workflow against a separate `rehearsal` GitHub environment and dedicated SSH secrets. In that test-only copy, replace every public Caddy hostname and every smoke/recovery/redirect/protocol-check URL with rehearsal-only hostnames whose A/AAAA records point to the disposable host. Obtain valid certificates for those test names so TLS validation stays enabled; never request production-domain certificates on the rehearsal host. Changing only SSH secrets is insufficient because the production workflow hardcodes its HTTPS URLs. Keep these substitutions and failure injection out of the production changes, and never overwrite the production secrets.
-
-| Case | Required result |
-| --- | --- |
-| Deploy-key authentication | `id` fails through the dispatcher; `weblog-release current`, prepare, upload and activate succeed. |
-| Malicious staging link | Upload a valid index and a link to `/etc/alpine-release` using rsync's `-a`. Inspect the receiver: the link is prefixed with `/rsyncd-munged/`. Activation refuses the release and leaves `current` unchanged. |
-| Link injected after activation | Activate a link-free test release, then upload that same harmless probe link into the active release. Request `/probe` through Caddy: expect 404, never the container file's contents. Verify `/rsyncd-munged` is absent inside the container. Remove the probe through rsync before further tests. |
-| Unsafe backup | Restoring a release containing a symlink fails validation before setting `current`. |
-| Retention after manual rollback | Create A-E in increasing mtime order, roll back to A, activate F, and verify A survives. After successful smoke and `prune F A`, A still exists; `rollback-if-current F A` succeeds. |
-| Activation failure before flip | Fail a rehearsal runner activation step before the remote activation command. Recovery leaves the baseline alone; no release is pruned. |
-| Activation failure after flip | In the rehearsal workflow only, append `exit 1` immediately after a successful remote activation. The activation step fails, smoke is skipped, recovery runs and restores the saved baseline. This exercises the same recovery branch as a lost SSH response after a flip. |
-| Smoke failure | Force only the rehearsal smoke step to fail. Recovery restores the baseline and verifies it over HTTPS; pruning is skipped. |
-| Current changed before recovery | Set current to a third valid release, then call `rollback-if-current F A`. The third release stays current. |
-| Cleanup failure | Make the rehearsal pruning step fail after a passing smoke test. The job fails visibly but the newly verified release stays active. |
-| Host recovery | Reboot and verify fresh `ops` sudo, root SSH refusal, container health, firewall rules and external IPv4/IPv6/HTTP/3. |
-
-Record the successful rehearsal commit and run URL before proceeding to the destructive rebuild. Add automated release-script regression coverage for argument rejection, symlink rejection, retention and conditional rollback when implementing Task 2; lint alone does not verify these behaviors.
-
-### Task 4: Provision the Debian 13 host
+### Task 4: Server provisioning files and merge prep to `main`
 
 **Files:**
-- Create: `server/bootstrap.sh`
 - Create: `server/daemon.json`
-- Create: `server/nftables.conf`
+- Create: `server/bootstrap.sh`
 
-- [ ] **Step 1: Snapshot and rebuild the existing VM (start of outage)**
-
-In the Hetzner console for the existing server:
-
-1. Create (or verify) a Cloud Firewall with inbound rules TCP 22, TCP 80, TCP 443, UDP 443, ICMP for both IPv4 and IPv6; outbound unrestricted. Restrict SSH sources only if both the operator and CI runners have permitted addresses; allowing only your workstation IP breaks GitHub-hosted deployments. Attach it before the outage and verify existing access.
-2. Before the outage, identify the SSH key selected when this server was originally created and verify that you still have its private half. Hetzner rebuilds reinject that original provisioning key; registering a new project key does not select it for this server's rebuild. Configure the workstation's SSH identity accordingly. If the original key is unavailable, prepare and rehearse a Hetzner rescue/key-installation procedure first; do not begin the rebuild assuming the current host's manually added keys will survive.
-3. Take a snapshot of the server. This is the rollback path; keep it until Task 8 is finished.
-4. Server → Rebuild → Debian 13. The server keeps its IPv4, IPv6 and firewall. Wait for the console to report it as running (about 2 minutes).
-5. Remove the stale host key locally: `ssh-keygen -R HOST` (and the IP if you connect by IP), then `ssh root@HOST` and accept the new fingerprint after comparing it with the one shown in the Hetzner console.
-
-- [ ] **Step 2: Write `server/daemon.json`**
+- [ ] **Step 1: Write `server/daemon.json`**
 
 ```json
 {
-  "userns-remap": "default",
-  "features": { "containerd-snapshotter": false },
   "live-restore": true,
   "no-new-privileges": true,
   "icc": false,
-  "userland-proxy": false,
-  "ipv6": true,
-  "fixed-cidr-v6": "fd00:d0c:1::/64",
   "log-driver": "json-file",
   "log-opts": { "max-size": "20m", "max-file": "5" }
 }
 ```
 
-Notes:
-- `userns-remap: default` creates a `dockremap` user with a subuid range (usually starting at 100000). Container uid 1000 becomes host uid 101000.
-- Docker 29 fresh installs default to the containerd image store, which Docker documents as incompatible with `userns-remap`. Explicitly select the legacy image store before creating workloads rather than relying on an automatic fallback. Verify the selected backend during rehearsal.
-- `userland-proxy: false` publishes ports with iptables rules only, avoiding the `docker-proxy` process per port.
-- `icc: false` is harmless with one container and good hygiene for later.
-- `fixed-cidr-v6` gives the default bridge a ULA range so `enable_ipv6` networks work; published IPv6 ports are NATed from the host's public address.
-
-- [ ] **Step 3: Write `server/nftables.conf`**
-
-```
-#!/usr/sbin/nft -f
-flush ruleset
-
-table inet filter {
-  chain input {
-    type filter hook input priority 0; policy drop;
-    ct state established,related accept
-    ct state invalid drop
-    iif lo accept
-    ip protocol icmp accept
-    ip6 nexthdr icmpv6 accept
-    tcp dport 22 ct state new accept
-    tcp dport { 80, 443 } accept
-    udp dport 443 accept
-  }
-  chain forward {
-    type filter hook forward priority 0; policy accept;
-  }
-  chain output {
-    type filter hook output priority 0; policy accept;
-  }
-}
-```
-
-`flush ruleset` clears Docker's iptables-nft tables too. At boot nftables must load before Docker; bootstrap explicitly restarts Docker after applying the firewall. Do not reload this file while Docker is running without immediately restarting Docker and rechecking public connectivity. Avoid a global SSH connection-rate bucket: unauthenticated Internet traffic could consume it and deny operator/CI access. SSH remains key-only with `MaxAuthTries` and cloud source restrictions where feasible.
-
-- [ ] **Step 4: Write `server/bootstrap.sh`**
-
-Prepare this file before the outage, then run it as root on the fresh VM. It can be rerun to apply the same configuration; the separately installed root-login disable file must be preserved on reruns.
+- [ ] **Step 2: Write `server/bootstrap.sh`**
 
 ```bash
 #!/usr/bin/env bash
@@ -559,9 +416,13 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ssh-keygen -l -f "${1:?usage: bootstrap.sh <ops-public-key-file>}" >/dev/null
 OPS_KEY=$(cat "$1")
 
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+
 apt-get update
-apt-get -y full-upgrade
-apt-get -y install ca-certificates curl gnupg git rsync nftables unattended-upgrades apt-listchanges sudo util-linux
+apt-get "${APT_OPTS[@]}" full-upgrade
+# python3 is required by rrsync.
+apt-get "${APT_OPTS[@]}" install ca-certificates curl gnupg git rsync python3 unattended-upgrades sudo util-linux
 
 # --- Docker CE ---
 install -m 0755 -d /etc/apt/keyrings
@@ -570,13 +431,22 @@ chmod a+r /etc/apt/keyrings/docker.asc
 # shellcheck disable=SC1091
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
 apt-get update
-apt-get -y install docker-ce docker-ce-cli containerd.io docker-compose-plugin
-install -m 0644 "$SCRIPT_DIR/daemon.json" /etc/docker/daemon.json
+apt-get "${APT_OPTS[@]}" install docker-ce docker-ce-cli containerd.io docker-compose-plugin
+# Hold Docker to the installed major version (e.g. "5:29"). To upgrade a major,
+# edit this pin after checking the release notes.
+DOCKER_MAJOR=$(dpkg-query -W -f='${Version}' docker-ce)
+DOCKER_MAJOR=${DOCKER_MAJOR%%.*}
+cat > /etc/apt/preferences.d/docker-major <<EOF
+Package: docker-ce docker-ce-cli docker-ce-rootless-extras
+Pin: version ${DOCKER_MAJOR}.*
+Pin-Priority: 990
+EOF
+install -D -m 0644 "$SCRIPT_DIR/daemon.json" /etc/docker/daemon.json
 dockerd --validate --config-file=/etc/docker/daemon.json
 systemctl enable docker
 systemctl restart docker
 
-# --- users ---
+# --- users and directories ---
 id ops >/dev/null 2>&1 || adduser --disabled-password --comment "" ops
 usermod -aG sudo,docker ops
 printf 'ops ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/90-weblog-ops
@@ -584,18 +454,24 @@ chmod 440 /etc/sudoers.d/90-weblog-ops
 visudo -cf /etc/sudoers
 install -d -m 700 -o ops -g ops /home/ops/.ssh
 printf '%s\n' "$OPS_KEY" > /home/ops/.ssh/authorized_keys
-chown ops:ops /home/ops/.ssh/authorized_keys; chmod 600 /home/ops/.ssh/authorized_keys
+chown ops:ops /home/ops/.ssh/authorized_keys
+chmod 600 /home/ops/.ssh/authorized_keys
 
 id deploy >/dev/null 2>&1 || adduser --disabled-password --comment "" --shell /bin/dash deploy
 usermod --shell /bin/dash deploy
 install -d -m 755 -o deploy -g deploy /srv/weblog /srv/weblog/site /srv/weblog/site/releases
 install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
 
+# Dedicated UID/GID 10001:10001 for the Caddy container.
+install -d -m 755 /var/lib/weblog /var/lib/weblog/caddy
+install -d -m 700 -o 10001 -g 10001 /var/lib/weblog/caddy/data /var/lib/weblog/caddy/config
+
 # --- release tooling ---
 install -m 0755 "$SCRIPT_DIR/weblog-release" /usr/local/bin/weblog-release
 install -m 0755 "$SCRIPT_DIR/weblog-deploy-shell" /usr/local/bin/weblog-deploy-shell
 
 # --- sshd ---
+# Debian 13 (OpenSSH 10) prefers hybrid post-quantum KEX by default.
 cat > /etc/ssh/sshd_config.d/10-hardening.conf <<'EOF'
 PermitRootLogin prohibit-password
 PasswordAuthentication no
@@ -608,10 +484,6 @@ MaxAuthTries 3
 LoginGraceTime 20
 ClientAliveInterval 300
 ClientAliveCountMax 2
-# Hybrid post-quantum key exchange only. ML-KEM needs OpenSSH 9.9+ (Debian 13
-# ships 10.x); sntrup761 stays for GitHub's ubuntu-24.04 runners (OpenSSH 9.6).
-# Drop sntrup761 once the deploy runner's OpenSSH supports ML-KEM.
-KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
 EOF
 cat > /etc/ssh/sshd_config.d/20-deploy.conf <<'EOF'
 Match User deploy
@@ -624,18 +496,10 @@ EOF
 sshd -t
 systemctl reload ssh
 
-# --- firewall ---
-install -m 0755 "$SCRIPT_DIR/nftables.conf" /etc/nftables.conf
-nft -c -f /etc/nftables.conf
-systemctl enable nftables
-systemctl restart nftables
-systemctl restart docker   # re-create Docker's chains after the ruleset load
-
 # --- automatic security updates ---
-cat > /etc/apt/apt.conf.d/50unattended-upgrades <<'EOF'
+# Keep the package's 50unattended-upgrades unmodified; append Docker here.
+cat > /etc/apt/apt.conf.d/52weblog-unattended-upgrades <<'EOF'
 Unattended-Upgrade::Origins-Pattern {
-    "origin=Debian,codename=${distro_codename},label=Debian-Security";
-    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
     "origin=Docker,codename=${distro_codename}";
 };
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
@@ -650,29 +514,114 @@ APT::Periodic::AutocleanInterval "7";
 EOF
 systemctl enable --now unattended-upgrades
 
-# --- kernel hardening (light) ---
+# --- kernel hardening & QUIC buffers ---
 cat > /etc/sysctl.d/90-hardening.conf <<'EOF'
 net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
 net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
 net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
 net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
 net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
 net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
 net.ipv4.tcp_syncookies = 1
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
 kernel.unprivileged_bpf_disabled = 1
+EOF
+# UDP buffers for HTTP/3 (quic-go warns below ~7.5 MB).
+cat > /etc/sysctl.d/91-quic.conf <<'EOF'
+net.core.rmem_max = 7500000
+net.core.wmem_max = 7500000
 EOF
 sysctl --system
 
 echo "bootstrap complete"
 ```
 
-Order of operations: upload the prepared `server/` directory to `/root/weblog-bootstrap/server/` before running bootstrap, as below. The script installs files relative to its own location, leaving `/opt/weblog` empty for a clean clone. The `Automatic-Reboot` setting is deliberate: `live-restore` covers compatible dockerd restarts, not host reboots. A kernel reboot at 04:30 causes downtime; the reboot rehearsal and Task 6 gate verify that the stack and firewall recover automatically.
+- [ ] **Step 3: Rehearse in a local Debian 13 VM**
 
-- [ ] **Step 5: Run it**
+Bootstrap, the forced command and the non-root container must run together once before the outage. Use a throwaway Debian 13 VM with systemd (not a container) and root SSH access by key. Replace `VM` with its address. Never copy the production certificates to it.
 
-From the workstation, using the tested infrastructure checkout:
+Bootstrap, then install the stack and a throwaway deploy key:
+
+```fish
+ssh root@VM 'mkdir -p /root/weblog-bootstrap/server'
+scp -r server/. root@VM:/root/weblog-bootstrap/server/
+scp ~/.ssh/id_ed25519.pub root@VM:/tmp/weblog-ops.pub
+ssh root@VM 'bash /root/weblog-bootstrap/server/bootstrap.sh /tmp/weblog-ops.pub' # expect: "bootstrap complete"
+ssh -o BatchMode=yes ops@VM 'sudo -n true'
+
+ssh ops@VM 'sudo -n install -d -o ops -g ops /opt/weblog'
+scp docker-compose.yml .env.example ops@VM:/opt/weblog/
+# local_certs: use Caddy's internal CA, so the VM never requests production certificates.
+begin; printf '{\n\tlocal_certs\n}\n\n'; cat Caddyfile; end | ssh ops@VM 'cat > /opt/weblog/Caddyfile'
+ssh ops@VM 'cp /opt/weblog/.env.example /opt/weblog/.env'
+
+mkdir -p -m 700 ~/weblog-rehearsal
+ssh-keygen -t ed25519 -f ~/weblog-rehearsal/key -C "weblog rehearsal" -N ""
+printf 'restrict,command="/usr/local/bin/weblog-deploy-shell" %s\n' (cat ~/weblog-rehearsal/key.pub) | ssh ops@VM 'sudo -n install -m 600 -o deploy -g deploy /dev/stdin /home/deploy/.ssh/authorized_keys'
+```
+
+Deploy through the restricted key with the same commands as CI:
+
+```fish
+hugo
+set -g deploy_ssh ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/weblog-rehearsal/key
+set -g rel (date -u +%Y%m%d%H%M%S)-(git rev-parse HEAD)
+$deploy_ssh deploy@VM id                     # expect: "command not permitted", exit 126
+$deploy_ssh deploy@VM weblog-release current # expect: empty output, exit 0
+$deploy_ssh deploy@VM "weblog-release prepare .$rel.1.tmp"
+rsync -az --delete -e "$deploy_ssh" public/ "deploy@VM:.$rel.1.tmp/"
+$deploy_ssh deploy@VM "weblog-release activate .$rel.1.tmp $rel" # expect: "activated ..."
+```
+
+Start Caddy, check it, reboot, and check again without starting anything by hand:
+
+```fish
+ssh ops@VM 'cd /opt/weblog && docker compose up -d --wait --wait-timeout 120 && docker compose logs --tail 100 caddy' # expect: healthy, no permission errors
+ssh ops@VM 'cd /opt/weblog && docker compose exec -T caddy id' # expect: uid=10001 gid=10001
+curl -kfsS --resolve webcodr.io:443:VM https://webcodr.io/ -o /dev/null -w '%{http_code}\n' # expect: 200; VM must be an IP address here
+ssh ops@VM 'sudo -n systemctl reboot'
+# Once back, repeat the curl and check that Caddy is healthy:
+ssh ops@VM 'cd /opt/weblog && docker compose ps'
+```
+
+Fix any failure and repeat on a fresh VM. Then delete the VM and `~/weblog-rehearsal`. Do not start Task 5 until this passes.
+
+- [ ] **Step 4: Lint, commit, and merge to `main`**
+
+Confirm `deploy_production.yml` is still disabled before pushing/merging:
+
+```fish
+mise x shellcheck@0.12.0 -- shellcheck server/bootstrap.sh server/weblog-release server/weblog-deploy-shell
+gh workflow view deploy_production.yml # expect: State: disabled_manually
+git add docker-compose.yml Caddyfile .env.example .gitignore server/ .github/workflows/deploy_production.yml
+git commit -m "ops: harden caddy container, add debian 13 bootstrap and restricted deploy"
+git push
+```
+
+---
+
+### Task 5: Snapshot, rebuild, and bootstrap (start of outage)
+
+- [ ] **Step 1: Verify Cloud Firewall, provisioning key, refresh backups, snapshot, and rebuild**
+
+In the Hetzner console:
+1. Ensure the Cloud Firewall allows inbound TCP 22, TCP 80, TCP 443, UDP 443, and ICMP (IPv4 + IPv6); outbound unrestricted. Do not restrict TCP 22 to your workstation IP alone or GitHub-hosted runners will be blocked.
+2. Confirm you still have the private half of the SSH key originally attached when this server was created (Hetzner rebuilds reinject that key).
+3. Rerun Task 0 Step 2 so backups match what is currently served.
+4. Take a **Snapshot** of the server (your ~2-minute rollback path).
+5. **Server → Rebuild → Debian 13**. Wait ~2 minutes for it to come up.
+6. Remove the stale host key (`ssh-keygen -R HOST`), then `ssh root@HOST` and confirm the new fingerprint against the Hetzner console.
+
+- [ ] **Step 2: Run `bootstrap.sh` and lock down root SSH**
+
+From your workstation in fish:
 
 ```fish
 ssh root@HOST 'mkdir -p /root/weblog-bootstrap/server'
@@ -681,96 +630,52 @@ scp ~/.ssh/id_ed25519.pub root@HOST:/tmp/weblog-ops.pub
 ssh root@HOST 'bash /root/weblog-bootstrap/server/bootstrap.sh /tmp/weblog-ops.pub'
 ```
 
-Keep an interactive root session open in a separate terminal until verification is complete. From a second workstation terminal, confirm key-only admin access and noninteractive sudo before installing the root-login override:
+Keep an interactive `root` session open until `ops` passes:
 
 ```fish
 ssh -o BatchMode=yes ops@HOST 'sudo -n true'
-# Stop here if the preceding command fails. Do not disable root access.
-```
+# Stop here if this fails. Do not disable root login.
 
-Only after that succeeds, run from the workstation:
-
-```fish
 printf 'PermitRootLogin no\n' | ssh ops@HOST 'sudo -n tee /etc/ssh/sshd_config.d/00-disable-root-login.conf >/dev/null'
 ssh ops@HOST 'sudo -n sshd -t && sudo -n systemctl reload ssh'
-ssh ops@HOST 'sudo -n sshd -T -C user=root,host=localhost,addr=127.0.0.1' | string match -r '^permitrootlogin no$'
-ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none root@HOST true # expect authentication failure
+ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none root@HOST true # expect failure
 ssh -o BatchMode=yes ops@HOST 'sudo -n true'
 ```
 
-Do not close the retained root session until both the refusal and the fresh `ops` sudo check behave as expected. Test Hetzner's rescue/console access before the outage; a passwordless root account does not provide a usable console password login by itself. The snapshot is the full rollback path.
+---
 
-- [ ] **Step 6: Commit**
+### Task 6: Install stack, restore state, start Caddy, and verify
 
-Run on the workstation before the outage, together with the rest of the prepared infrastructure changes:
+- [ ] **Step 1: Clone `/opt/weblog` and configure `.env`**
 
-```fish
-shellcheck server/bootstrap.sh server/weblog-release server/weblog-deploy-shell
-git add server/
-git commit -m "ops: add debian 13 bootstrap, docker daemon config and nftables ruleset"
-```
-
-### Task 5: Install the compose stack
-
-- [ ] **Step 1: Clone the repo as `ops`**
-
-On the server in Bash as `ops`. Replace `TESTED_INFRA_COMMIT` with the recorded, pushed infrastructure commit from the rehearsal, not the old `main` or the unmerged workflow branch:
+On the server in Bash as `ops`:
 
 ```bash
 sudo install -d -o ops -g ops /opt/weblog
 git clone https://github.com/webcodr/weblog.git /opt/weblog
 cd /opt/weblog
-git checkout --detach TESTED_INFRA_COMMIT
-printf 'WEBLOG_SITE_DIR=/srv/weblog/site\n' > .env
+cp .env.example .env
 ```
 
-`/opt/weblog` is a plain checkout, read by `ops` only. The container never sees it; it only receives the Caddyfile and the site directory as mounts.
+Keep default permissions on `/opt/weblog` (`755`/`644`) so Caddy (`10001:10001`) can read `Caddyfile`.
 
-- [ ] **Step 2: Create the deploy key**
+- [ ] **Step 2: Generate and install the dedicated CI deploy key**
 
-On your workstation, generate a key dedicated to CI and never used anywhere else:
+From your workstation in fish:
 
 ```fish
 ssh-keygen -t ed25519 -f ~/.ssh/weblog_deploy -C "github-actions weblog deploy" -N ""
-```
-
-From the workstation, stream only the public half into the server-side installation command. No private key is copied to the server:
-
-```fish
 set -l deploy_public_key (string collect < ~/.ssh/weblog_deploy.pub)
 printf 'restrict,command="/usr/local/bin/weblog-deploy-shell" %s\n' "$deploy_public_key" | ssh ops@HOST 'sudo -n install -m 600 -o deploy -g deploy /dev/stdin /home/deploy/.ssh/authorized_keys'
+
+# Verify confinement (both checks required):
+ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST id                     # expect: "command not permitted", exit 126
+ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST weblog-release current # expect: empty output, exit 0
 ```
 
-- [ ] **Step 3: Verify the restriction**
+- [ ] **Step 3: Restore certificates and the last release**
 
-From the workstation:
-
-```fish
-ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST id # expect: "command not permitted", exit 126
-ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST weblog-release current # expect: no output, exit 0
-```
-
-Both checks are required: an authentication failure or `nologin` rejection is not a passing restriction test. The positive check proves that authentication and the dispatcher actually work.
-
-### Task 6: First start of Caddy
-
-- [ ] **Step 1: Create volumes and fix ownership**
-
-On the server in Bash as `ops`:
-
-```bash
-cd /opt/weblog
-docker compose create
-MAPPED_UID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subuid) + 1000 ))
-MAPPED_GID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subgid) + 1000 ))
-for v in weblog_caddy_data weblog_caddy_config; do
-  sudo chown "$MAPPED_UID:$MAPPED_GID" "$(docker volume inspect -f '{{.Mountpoint}}' "$v")"
-done
-```
-
-- [ ] **Step 2: Restore the certificate store and the last release**
-
-From the workstation, upload the Task 0 backups. The deploy shell is restricted, so use `ops`:
+Upload from workstation in fish:
 
 ```fish
 ssh ops@HOST 'mkdir -p -m 700 /home/ops/weblog-restore && chmod 700 /home/ops/weblog-restore'
@@ -779,48 +684,42 @@ rsync -az ~/weblog-migration/release/ ops@HOST:/home/ops/weblog-restore/release/
 scp ~/weblog-migration/release-name ops@HOST:/home/ops/weblog-restore/release-name
 ```
 
-On the server in Bash as `ops`. Stop immediately on any validation or restore failure; do not start Caddy with a partial restore:
+Restore on the server in Bash as `ops` (check for `restore complete` at the end):
 
 ```bash
+bash <<'RESTORE'
 set -euo pipefail
-MAPPED_UID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subuid) + 1000 ))
-MAPPED_GID=$(( $(awk -F: '/^dockremap:/{print $2}' /etc/subgid) + 1000 ))
-DATA_MP=$(docker volume inspect -f '{{.Mountpoint}}' weblog_caddy_data)
-sudo rsync -a /home/ops/weblog-restore/caddy_data/ "$DATA_MP"/
-sudo chown -R "$MAPPED_UID:$MAPPED_GID" "$DATA_MP"
+sudo rsync -a --chown=10001:10001 /home/ops/weblog-restore/caddy_data/ /var/lib/weblog/caddy/data/
 
 REL=$(cat /home/ops/weblog-restore/release-name)
 [[ "$REL" =~ ^[0-9]{14}-[0-9a-f]{40}$ ]]
 test -z "$(find /home/ops/weblog-restore/release -type l -print -quit)"
 sudo install -d -o deploy -g deploy "/srv/weblog/site/releases/$REL"
-sudo rsync -a --chown=deploy:deploy /home/ops/weblog-restore/release/ "/srv/weblog/site/releases/$REL/"
+sudo rsync -a --chown=deploy:deploy --chmod=Du=rwx,Dg=rx,Do=rx,Fu=rw,Fg=r,Fo=r /home/ops/weblog-restore/release/ "/srv/weblog/site/releases/$REL/"
 sudo -u deploy weblog-release rollback "$REL"
 sudo rm -rf /home/ops/weblog-restore
+echo "restore complete"
+RESTORE
 ```
 
-The baseline passes the same name, index and symlink checks as later releases. Do not bypass a rejected symlink by manually setting `current`; rebuild the backup as regular files instead. CI later retains the five newest releases plus the current and saved previous targets if older.
-
-- [ ] **Step 3: Start and check**
+- [ ] **Step 4: Start Caddy and verify locally**
 
 On the server in Bash as `ops`:
 
 ```bash
+cd /opt/weblog
 docker compose up -d --wait --wait-timeout 120
-docker compose logs --tail 100 caddy # expect: no "permission denied", certificates load from restored storage
-docker compose exec caddy id      # expect: uid=1000
-ps -o user,pid,cmd -C caddy       # expect: host user 101000 (or your mapped uid), not root
+docker compose logs --tail 100 caddy # expect: no permission/autosave/UDP buffer warnings; certs loaded from storage
+docker compose exec caddy id         # expect: uid=10001 gid=10001
 docker compose exec caddy test ! -e /rsyncd-munged
 curl -fsS --connect-timeout 10 --max-time 30 --resolve webcodr.io:443:127.0.0.1 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
 ```
 
-Expect a healthy container and 200 with normal certificate validation. Investigate unexpected issuance by checking the restored path, ownership, certificate expiry and renewal schedule; renewal activity alone does not prove a bad restore. This local check does not end the outage.
+- [ ] **Step 5: Verify public TLS (IPv4, IPv6, HTTP/3, post-quantum)**
 
-- [ ] **Step 4: Verify public TLS, both address families, and HTTP/3**
-
-From the workstation in fish, on a connection with working public IPv4 and IPv6. Confirm `curl --version` lists `HTTP3` before running the HTTP/3 checks; use an HTTP/3-capable curl and another dual-stack connection if necessary, rather than allowing fallback or skipping a family.
+From your workstation in fish (confirm `curl --version` lists `HTTP3`):
 
 ```fish
-curl --version
 for family in -4 -6
     for domain in webcodr.io webcodr.dev
         curl $family -fsS --connect-timeout 10 --max-time 30 "https://$domain/" -o /dev/null -w '%{http_code}\n'
@@ -830,122 +729,104 @@ for family in -4 -6
         curl $family -fsSIL --connect-timeout 10 --max-time 30 "https://$domain/"
     end
 end
-```
 
-Confirm post-quantum key exchange on both apex domains (needs OpenSSL 3.5+ on the workstation; the handshake must succeed and report the group):
-
-```fish
 for domain in webcodr.io webcodr.dev
     openssl s_client -connect $domain:443 -servername $domain -groups X25519MLKEM768 </dev/null 2>&1 | string match -r 'Negotiated TLS1.3 group: X25519MLKEM768'
 end
 ```
 
-Every command must succeed: apex requests must return 200, HTTP/3 must report version 3 with 200, and `www` must redirect to its matching apex with a final 200. These are manual gates: the loop's final exit status alone does not prove every request passed. Do not use `-k`; an `alt-svc` header is only an advertisement, not proof that UDP/443 works.
-
-- [ ] **Step 5: Reboot and repeat the public checks**
-
-From the workstation:
+- [ ] **Step 6: Reboot and re-verify (end of outage)**
 
 ```fish
 ssh ops@HOST 'sudo -n systemctl reboot'
-# After the host returns, these must succeed without manually starting Docker or Caddy:
-ssh -o ConnectTimeout=10 ops@HOST 'sudo -n true && systemctl is-active docker nftables'
-ssh ops@HOST 'cd /opt/weblog && docker compose ps && sudo -n nft list ruleset'
+# Once back:
+ssh -o ConnectTimeout=10 ops@HOST 'sudo -n true && systemctl is-active docker'
+ssh ops@HOST 'cd /opt/weblog && docker compose ps'
+ssh ops@HOST 'ip -6 route show default' # expect: via fe80::1, not "proto ra"
 ```
 
-Wait for the container healthcheck to report healthy, then rerun **every Step 4 request**. Verify root SSH is still refused, the remapped UID remains correct, and the input-drop firewall and Docker publishing rules survived. Only now is the outage over. If these checks fail, keep the snapshot and backups, repair within the agreed window or rebuild from the snapshot; verify the old site's TLS and host key when rolling back.
+Wait for Caddy to report healthy, then rerun Step 5. Verify `root` SSH is still refused. If anything fails and cannot be fixed quickly, rebuild from the Hetzner snapshot.
 
-### Task 7: Rotate the GitHub deploy secrets
+**If you roll back to the snapshot:** `main` already contains the new workflow and compose file, which do not work with the old host. Keep `deploy_production.yml` disabled and do not `git pull` on the old host. Revert the prep commit from Task 4 Step 4 on `main` before re-enabling deploys. If Task 7 Step 1 is already done, also restore the old `production` secrets.
+
+---
+
+### Task 7: Rotate GitHub secrets and run first deploy
 
 - [ ] **Step 1: Update the `production` environment secrets**
 
-`SSH_USERNAME=deploy`, `SSH_KEY` is the private half of `weblog_deploy` from Task 5, `SSH_KNOWN_HOSTS` is the output of `ssh-keyscan -t ed25519 HOST` from the rebuilt server (compare against the fingerprint you accepted in Task 4). `SSH_HOST` is unchanged.
+- `SSH_USERNAME`: `deploy`
+- `SSH_KEY`: private key `~/.ssh/weblog_deploy` from Task 6 Step 2
+- `SSH_KNOWN_HOSTS`: output of `ssh-keyscan -t ed25519 HOST` using the exact literal `HOST` value stored in `SSH_HOST` (compare against the fingerprint accepted in Task 5)
+- `SSH_HOST`: unchanged
 
-- [ ] **Step 2: Delete the old deploy key material**
+Delete `~/weblog-migration/caddy_data` now.
 
-The old private key in the previous `SSH_KEY` secret is now overwritten. The old public key lived only on the wiped disk and in the snapshot. Delete `~/weblog-migration/caddy_data` on your workstation now, and the whole `~/weblog-migration` directory once Task 8 passes.
+- [ ] **Step 2: Re-enable and run the deploy workflow**
 
-### Task 8: First deploy through the new path
-
-- [ ] **Step 1: Merge the tested infrastructure and Task 3 workflow branches** into `main`, coordinating the workflow/secrets transition so no old-protocol deployment is mistaken for a successful new deploy. The final push triggers the new workflow. On the server as `ops`, attach the infrastructure checkout to `main` after both merges:
-
-```bash
-cd /opt/weblog
-git fetch origin
-git switch main
-git pull --ff-only
-docker compose up -d --wait --wait-timeout 120
+```fish
+gh workflow enable deploy_production.yml
+gh workflow run deploy_production.yml --ref main
 ```
 
-- [ ] **Step 2: Watch the run.** `prepare`, rsync, `activate`, smoke and `prune` must succeed. Confirm from the workstation:
+Watch the run complete, then verify:
 
 ```fish
 ssh ops@HOST 'ls -la /srv/weblog/site/releases; readlink /srv/weblog/site/current'
-```
-
-- [ ] **Step 3: Confirm production rollback with the deploy key** while CI is idle. Failure-path injection belongs in the mandatory rehearsal, not production. From the workstation, replace the two names below with actual retained release names:
-
-```fish
-set -l previous_release PREVIOUS_RELEASE_NAME
-set -l newest_release NEWEST_RELEASE_NAME
-ssh -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback $previous_release"
-curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
-curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.dev/ -o /dev/null -w '%{http_code}\n'
-ssh -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback $newest_release"
-curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
-curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.dev/ -o /dev/null -w '%{http_code}\n'
-```
-
-- [ ] **Step 4: Verify headers and HTTP/3**
-
-From the workstation:
-
-```fish
 curl -fsSI --connect-timeout 10 --max-time 30 https://webcodr.io/ | string match -ri '^(strict-transport-security|content-security-policy|alt-svc|server):.*'
 ```
 
-Expect HSTS, CSP, an `alt-svc: h3=` header, and no `server` header. Repeat Task 6 Step 4's `--http3-only` checks to prove protocol connectivity; the header alone is insufficient.
+- [ ] **Step 3: Smoke-test manual rollback with the deploy key**
 
-- [ ] **Step 5: Delete the snapshot** after a few days of normal operation, and remove `~/weblog-migration` from your workstation.
+Replace `PREV` and `NEWEST` with two actual retained release names from Step 2:
 
-### Task 9: Documentation
+```fish
+ssh -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback PREV"
+curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
+ssh -o IdentitiesOnly=yes -i ~/.ssh/weblog_deploy deploy@HOST "weblog-release rollback NEWEST"
+curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n'
+```
+
+- [ ] **Step 4: Cleanup**
+
+Remove `~/weblog-migration` from your workstation now, and delete the Hetzner snapshot after a few days of normal operation.
+
+---
+
+### Task 8: Update `AGENTS.md`
 
 **Files:**
 - Modify: `AGENTS.md`
 
 - [ ] **Step 1: Update the Deployment section**
 
-Replace the references to `~/projects/weblog/site` with `/srv/weblog/site`, document key-only `ops` with explicit passwordless sudo and `deploy` with a dash login shell plus forced commands, and state that uploads use `rrsync -wo -munge`. Document conditional rollback on activation/smoke failures, post-smoke pruning that protects the previous release, the loopback health endpoint, and the tested recovery gates. The compose stack lives at `/opt/weblog` on `main` after Task 8; infra changes are applied with `git pull --ff-only && docker compose up -d --wait` in the server's Bash session as `ops`. Remove the old one-time path-migration paragraph. Keep workstation examples in fish.
+Document `/opt/weblog` (with `.env` pointing to `/srv/weblog/site` and `/var/lib/weblog/caddy/{data,config}`), key-only `ops` with `NOPASSWD` sudo, `deploy` with `/bin/dash` + `weblog-deploy-shell` (`rrsync -wo -munge` + `weblog-release`), Caddy running as `10001:10001` read-only, and applying infra changes via `git pull --ff-only && docker compose up -d --wait --force-recreate` as `ops` (`--force-recreate` is required: `git pull` replaces `Caddyfile`, and without it the running container keeps the old file). Note that Docker major upgrades require editing `/etc/apt/preferences.d/docker-major`. Remove the old `~/projects/weblog/site`, fish remote shell, and path-migration notes.
 
 - [ ] **Step 2: Commit**
 
 ```fish
 git add AGENTS.md
-git commit -m "docs: describe the rebuilt production host and restricted deploy path"
+git commit -m "docs: describe rebuilt production host and restricted deploy path"
 ```
 
 ---
 
 ## Post-Rebuild Checklist
 
-- `docker compose exec caddy id` shows uid 1000, and the host process runs as the remapped uid.
-- `docker compose exec caddy touch /x` fails with a read-only filesystem error.
-- `ssh deploy@HOST id` is refused; `ssh deploy@HOST weblog-release current` works.
-- `ssh root@HOST` is refused; `ssh ops@HOST` works with key only.
-- `ssh ops@HOST 'sudo -n true'` succeeds in a fresh session, including after reboot.
-- `ssh -v ops@HOST true 2>&1 | string match 'kex: algorithm:*'` reports `mlkem768x25519-sha256` from the workstation; a deploy from GitHub Actions still connects (it negotiates `sntrup761x25519-sha512`), and `ssh -o KexAlgorithms=curve25519-sha256 ops@HOST true` is refused.
-- Container health is healthy via the loopback index endpoint; 8080 is not published.
-- Uploaded links are munged, activation/restoration reject links, and `/rsyncd-munged` does not exist inside Caddy.
-- Rehearsal proves activation-failure and smoke-failure rollback, protection of an old previous release, and no rollback on pruning failure.
-- Public TLS passes over IPv4 and IPv6 and `--http3-only` reports HTTP/3, before and after reboot.
-- `openssl s_client -groups X25519MLKEM768` negotiates `X25519MLKEM768` on both apex domains.
-- `nft list ruleset` shows the input policy `drop` with 22, 80, 443 open.
-- `systemctl status unattended-upgrades` is active and `/var/log/unattended-upgrades/` fills over the following week.
-- Dependabot still opens PRs for the Caddy image digest; merging one and running `git pull --ff-only && docker compose up -d --wait` as `ops` recreates the container.
+- `docker compose exec caddy id` shows `uid=10001 gid=10001` and `docker compose exec caddy touch /x` fails with read-only filesystem.
+- `ssh deploy@HOST id` is refused; `ssh deploy@HOST weblog-release current` succeeds.
+- `ssh root@HOST` is refused; `ssh ops@HOST 'sudo -n true'` succeeds before and after reboot.
+- `ssh -v ops@HOST true 2>&1 | string match '*kex: algorithm:*'` negotiates `mlkem768x25519-sha256` by default.
+- Container healthcheck is healthy on loopback `:8080` (not published).
+- Public HTTPS works over IPv4, IPv6, and `--http3-only` (and negotiates `X25519MLKEM768`) before and after reboot.
+- `ip -6 route show default` is static (`via fe80::1`), not `proto ra`, and Caddy logs show no UDP buffer warnings.
+- `apt-cache policy docker-ce` shows the major-version pin at priority 990.
+- `systemctl status unattended-upgrades` is active and `/var/log/unattended-upgrades/` logs updates over the following week.
+- Recommended: external uptime monitor on both apex domains so a failed 04:30 automatic reboot is noticed.
 
 ## Deliberately Not Done
 
-- **Rootless Docker.** See Decisions. User-namespace remapping covers the main risk with less networking friction.
-- **fail2ban.** SSH is key-only with `MaxAuthTries 3`. Brute-force noise in the logs is not a risk worth another daemon; a global connection-rate bucket would also let that noise block legitimate admin and CI connections.
-- **Caddy access logs.** Not enabled today, not needed for a blog, and enabling them would add a personal-data retention question. Leave off.
-- **AppArmor profile for Caddy.** Debian ships AppArmor enabled and Docker applies its default `docker-default` profile automatically. A custom profile adds maintenance for marginal gain on a read-only, non-root, capability-less container.
+- **Docker `userns-remap` / Rootless Docker.** Dedicated non-root UID `10001:10001` + read-only rootfs + `cap_drop: ALL` covers the practical risk without disabling Docker 29's containerd image store or `subuid` volume management.
+- **Host `nftables`.** Hetzner Cloud Firewall filters inbound traffic before the VM and avoids Docker `iptables-nft` conflicts.
+- **Custom SSH `KexAlgorithms`.** Debian 13 (OpenSSH 10) already prefers hybrid post-quantum KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) by default without risking lockout or runner breakage.
+- **fail2ban / Caddy access logs / custom AppArmor profile.** SSH is key-only with `MaxAuthTries 3`, access logs aren't needed, and Docker's default AppArmor profile is active.
