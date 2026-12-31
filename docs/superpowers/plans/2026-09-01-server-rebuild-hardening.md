@@ -4,11 +4,11 @@
 
 **Shell convention:** All workstation commands run in **fish**, including local Git and validation commands. Fences marked `bash` are server-side script contents or commands run in a Bash session on the Debian host. GitHub Actions `run:` blocks use the runner's Bash shell. Replace `HOST` and `OLD_USER` before running commands.
 
-**Goal:** Rebuild the production host from scratch on Debian 13 (Trixie) with a simple, least-privilege layout: a non-root read-only resource-limited Caddy container, fixed host paths outside `$HOME`, a restricted deploy identity, and automatic security updates.
+**Goal:** Rebuild the production host from scratch on Debian 13 (Trixie) with a simple, least-privilege layout: a non-root read-only resource-limited Caddy container, fixed host paths outside `$HOME`, a restricted deploy identity, automatic security updates, and a Rex terminal server that is reachable only over Tailscale.
 
-**Architecture:** The existing Hetzner VM (2 vCPU, 2 GB RAM) is reinstalled in place via Hetzner "Rebuild" so it keeps its IPv4/IPv6 addresses and Cloud Firewall attachment. Three Unix identities: `root` (console/rescue only), `ops` (admin, key-only, `NOPASSWD` sudo, owns `/opt/weblog`), and `deploy` (dash shell, forced SSH command only, owns `/srv/weblog/site`). Caddy runs in Docker CE as dedicated unprivileged UID/GID `10001:10001` (matching no host login user) on a read-only root filesystem, with `/var/lib/weblog/caddy/{data,config}` for ACME state. GitHub Actions rsyncs a release into `/srv/weblog/site/releases/` through `rrsync -wo -munge` and calls `weblog-release` to activate or roll back.
+**Architecture:** The existing Hetzner VM (2 vCPU, 2 GB RAM) is reinstalled in place via Hetzner "Rebuild" so it keeps its IPv4/IPv6 addresses and Cloud Firewall attachment. Three Unix identities: `root` (console/rescue only), `ops` (admin, key-only, `NOPASSWD` sudo, owns `/opt/weblog`), and `deploy` (dash shell, forced SSH command only, owns `/srv/weblog/site`). Caddy runs in Docker CE as dedicated unprivileged UID/GID `10001:10001` (matching no host login user) on a read-only root filesystem, with `/var/lib/weblog/caddy/{data,config}` for ACME state. GitHub Actions rsyncs a release into `/srv/weblog/site/releases/` through `rrsync -wo -munge` and calls `weblog-release` to activate or roll back. [Rex](https://www.superlogical.com/rex) runs as a systemd user service of `ops` and joins the tailnet as its own device, `weblog-rex`, without a public port.
 
-**Tech Stack:** Debian 13 Trixie, Docker CE + Compose v2 plugin, Caddy 2.11 (alpine image, digest pinned), OpenSSH 10.6+ from `trixie-backports` (hybrid PQ key exchange and ML-DSA-44/Ed25519 keys), `rrsync`, `unattended-upgrades`, Hetzner Cloud Firewall.
+**Tech Stack:** Debian 13 Trixie, Docker CE + Compose v2 plugin, Caddy 2.11 (alpine image, digest pinned), OpenSSH 10.6+ from `trixie-backports` (hybrid PQ key exchange and ML-DSA-44/Ed25519 keys), `rrsync`, `unattended-upgrades`, Hetzner Cloud Firewall, Rex 1.0 (stable channel) with built-in Tailscale.
 
 ---
 
@@ -22,6 +22,10 @@
 - **Forced SSH command for deploys.** `weblog-deploy-shell` restricts the `deploy` key to `rrsync -wo -munge` inside `/srv/weblog/site/releases` and four `weblog-release` subcommands (`prepare`, `activate`, `rollback`, `current`). Symlinks are munged on upload and rejected on activation/restore, and `/rsyncd-munged` does not exist in the container.
 - **OpenSSH from `trixie-backports`.** The admin key is `ssh-mldsa44-ed25519`, which needs OpenSSH 10.6; Debian 13 ships 10.0. Only the `openssh` source package is pinned to backports, and `unattended-upgrades` is told to update it. The trade-off is that backports are not covered by the Debian security team, so fixes can arrive later than in stable.
 - **No P-256 or Ed25519-only keys where there is a choice.** NIST deprecated curves below 384 bits on 2026-12-30 and disallows them after 2027 ([timeline](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition)). These are US federal rules, followed here as good practice. The CI deploy key, the host key pinned in CI and the TLS certificates use P-384 as an interim step, because the `ubuntu-24.04` runner (OpenSSH 9.6) and public CAs cannot use ML-DSA yet. NIST deprecates P-384 after 2028.
+- **Rex with its built-in Tailscale, as a personal server of `ops`.** Rex joins the tailnet itself, so the host needs no `tailscaled`, no new firewall rule and no change to Docker's networking. It runs as `ops` because it is an admin terminal; the packaged shared server runs as a locked account that cannot administer anything.
+- **Only the Tailscale user who signs `weblog-rex` in can connect.** That is Rex's default. Rex has no login of its own, and `ops` has passwordless `sudo`, so **this Tailscale account becomes equivalent to root on the server**. Protect its identity provider with a hardware key or passkey. Never use `--tailscale-allow-tailnet-members`, `--allow-anonymous` or a tag: a tagged device has no owner and would need the first option.
+- **Rex is added last and is optional.** It is set up after the site is back and deploys work, so a Rex problem cannot extend the outage. Public SSH stays: CI needs it, and it is the way in when Tailscale or Rex is down.
+- **Rex updates are manual.** It is closed-source software from a third-party repository whose packages install as root, and restarting it ends the programs in its sessions. The repository is pinned so that it can only supply Rex and its keyring.
 - **In-place rebuild with snapshot rollback.** A Hetzner snapshot taken right before rebuilding provides a ~2-minute rollback path, and keeping the IPs avoids any DNS change. Freezing `deploy_production.yml` in Task 0 lets all prep changes merge directly to `main` before the outage—no dual-branch juggling or detached HEAD.
 
 ## File Structure
@@ -34,6 +38,8 @@
 - Create `server/weblog-deploy-shell`: SSH forced-command dispatcher for `deploy`.
 - Create `server/daemon.json`: minimal Docker daemon config.
 - Create `server/bootstrap.sh`: idempotent host provisioning script.
+- Create `server/install-rex.sh`: adds the pinned Rex repository and installs Rex for `ops`.
+- Create `server/rex-weblog.conf`: systemd drop-in with Tailscale options and resource limits for Rex.
 - Modify `.github/workflows/deploy_production.yml`: restricted deploy protocol.
 - Modify `AGENTS.md`: document the rebuilt host layout.
 
@@ -405,6 +411,8 @@ Keep `permissions: {}`, pinned actions, `concurrency`, SSH key setup (`umask 077
 **Files:**
 - Create: `server/daemon.json`
 - Create: `server/bootstrap.sh`
+- Create: `server/install-rex.sh`
+- Create: `server/rex-weblog.conf`
 
 - [ ] **Step 1: Write `server/daemon.json`**
 
@@ -594,7 +602,86 @@ sysctl --system
 echo "bootstrap complete"
 ```
 
-- [ ] **Step 3: Rehearse in a local Debian 13 VM**
+- [ ] **Step 3: Write `server/rex-weblog.conf`**
+
+```ini
+# Drop-in for the packaged systemd user unit rex.service.
+[Service]
+ExecStart=
+ExecStart=/usr/bin/rex server run --log-format text --tailscale --tailscale-hostname weblog-rex
+# Terminals run inside this unit. The limits leave room for Caddy (384 MB) on the 2 GB host.
+MemoryHigh=640M
+MemoryMax=768M
+TasksMax=512
+CPUQuota=100%
+```
+
+- [ ] **Step 4: Write `server/install-rex.sh`**
+
+This sets up the repository like Superlogical's `install.sh`, but checks the key fingerprint and limits what the repository may supply. Debian has an unrelated package that is also named `rex`, so the pins are required.
+
+```bash
+#!/usr/bin/env bash
+# Run as root after bootstrap.sh. Safe to run again, which also updates Rex.
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+id ops >/dev/null
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+REPO=https://pkgs.superlogical.com/rex
+KEY_FPR=E28636AC71905C6DDE40C1EDFAA6B80F641307A7
+KEYRING=/usr/share/keyrings/rex-archive-keyring.gpg
+
+KEY_TMP=$(mktemp)
+trap 'rm -f "$KEY_TMP"' EXIT
+curl -fsSL "$REPO/keys/rex-archive-keyring.gpg" -o "$KEY_TMP"
+# The file must hold exactly one primary key, and it must be the expected one.
+FOUND=$(gpg --show-keys --with-colons "$KEY_TMP" | awk -F: '$1 == "pub" { p = 1 } $1 == "fpr" && p { print $10; p = 0 }')
+[ "$FOUND" = "$KEY_FPR" ] || { echo "unexpected Rex signing key: $FOUND" >&2; exit 1; }
+install -m 0644 "$KEY_TMP" "$KEYRING"
+
+cat > /etc/apt/sources.list.d/rex.sources <<EOF
+Types: deb
+URIs: $REPO/apt
+Suites: stable
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: $KEYRING
+EOF
+# 1. Take rex from this repository. 2. Never install Debian's unrelated rex.
+# 3. Take the keyring package too. 4. Take nothing else from this repository.
+cat > /etc/apt/preferences.d/rex <<'EOF'
+Package: rex
+Pin: origin pkgs.superlogical.com
+Pin-Priority: 1001
+
+Package: rex
+Pin: release *
+Pin-Priority: -1
+
+Package: rex-archive-keyring
+Pin: origin pkgs.superlogical.com
+Pin-Priority: 1001
+
+Package: *
+Pin: origin pkgs.superlogical.com
+Pin-Priority: -1
+EOF
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install rex
+dpkg-query -W -f='${Maintainer}\n' rex | grep -i superlogical >/dev/null
+
+install -D -m 0644 "$SCRIPT_DIR/rex-weblog.conf" /etc/systemd/user/rex.service.d/weblog.conf
+# Keeps the ops user services running without a login, and starts them at boot.
+loginctl enable-linger ops
+rex version
+echo "rex installed"
+```
+
+- [ ] **Step 5: Rehearse in a local Debian 13 VM**
 
 Bootstrap, the forced command and the non-root container must run together once before the outage. Use a throwaway Debian 13 VM with systemd (not a container) and root SSH access by a classical key (Ed25519, ECDSA or RSA; the VM starts with OpenSSH 10.0). Replace `VM` with its address. Never copy the production certificates to it.
 
@@ -650,14 +737,22 @@ ssh ops@VM 'sudo -n systemctl reboot'
 ssh ops@VM 'cd /opt/weblog && docker compose ps'
 ```
 
+Rehearse Rex with Task 8 Steps 1 to 4, using `VM` instead of `HOST`. For Step 2, copy `server/` first, because the VM has no checkout:
+
+```fish
+scp -r server ops@VM:/opt/weblog/
+```
+
+Afterwards, delete the `weblog-rex` device in the Tailscale admin console. Otherwise the production server gets the name `weblog-rex-1`.
+
 Fix any failure and repeat on a fresh VM. Then delete the VM and `~/weblog-rehearsal`. Do not start Task 5 until this passes.
 
-- [ ] **Step 4: Lint, commit, and merge to `main`**
+- [ ] **Step 6: Lint, commit, and merge to `main`**
 
 Confirm `deploy_production.yml` is still disabled before pushing/merging:
 
 ```fish
-mise x shellcheck@0.12.0 -- shellcheck server/bootstrap.sh server/weblog-release server/weblog-deploy-shell
+mise x shellcheck@0.12.0 -- shellcheck server/bootstrap.sh server/install-rex.sh server/weblog-release server/weblog-deploy-shell
 gh workflow view deploy_production.yml # expect: State: disabled_manually
 git add docker-compose.yml Caddyfile .env.example .gitignore server/ .github/workflows/deploy_production.yml
 git commit -m "ops: harden caddy container, add debian 13 bootstrap and restricted deploy"
@@ -809,7 +904,7 @@ ssh ops@HOST 'ip -6 route show default' # expect: via fe80::1, not "proto ra"
 
 Wait for Caddy to report healthy, then rerun Step 5. Verify `root` SSH is still refused. If anything fails and cannot be fixed quickly, rebuild from the Hetzner snapshot.
 
-**If you roll back to the snapshot:** `main` already contains the new workflow and compose file, which do not work with the old host. Keep `deploy_production.yml` disabled and do not `git pull` on the old host. Revert the prep commit from Task 4 Step 4 on `main` before re-enabling deploys. If Task 7 Step 1 is already done, also restore the old `production` secrets.
+**If you roll back to the snapshot:** `main` already contains the new workflow and compose file, which do not work with the old host. Keep `deploy_production.yml` disabled and do not `git pull` on the old host. Revert the prep commit from Task 4 Step 6 on `main` before re-enabling deploys. If Task 7 Step 1 is already done, also restore the old `production` secrets.
 
 ---
 
@@ -855,14 +950,87 @@ Remove `~/weblog-migration` from your workstation now, and delete the Hetzner sn
 
 ---
 
-### Task 8: Update `AGENTS.md`
+### Task 8: Add the Rex server on the tailnet
+
+Start only when Task 7 is done: the site is live and deploys work. The Cloud Firewall needs no change.
+
+- [ ] **Step 1: Prepare the tailnet**
+
+In the Tailscale admin console:
+1. Turn on **MagicDNS** and **HTTPS Certificates** (DNS page). Rex needs both. The certificate puts `weblog-rex.<tailnet>.ts.net` into public Certificate Transparency logs; the server itself stays unreachable from the internet.
+2. Check that the account you will sign in with is protected by a passkey or hardware key. It becomes equivalent to root on the server.
+3. If other people or shared devices are on the tailnet, limit access to `weblog-rex` on TCP 443 to your own user in the access policy. Rex refuses other users anyway; this is a second layer.
+
+- [ ] **Step 2: Install Rex and start it for `ops`**
+
+```fish
+ssh ops@HOST 'sudo -n bash /opt/weblog/server/install-rex.sh' # expect: "rex 1.x", "rex installed"
+ssh ops@HOST 'systemctl --user daemon-reload && systemctl --user enable --now rex.socket rex.service'
+```
+
+Enable both units. `rex.socket` alone, which `rex server install` sets up, starts Rex only on the first local connection, so `weblog-rex` would stay offline after a reboot.
+
+- [ ] **Step 3: Sign in to Tailscale**
+
+```fish
+ssh ops@HOST 'rex server status' # shows a Tailscale sign-in link; repeat after a few seconds if it is missing
+```
+
+Open the link and sign in with your own user. Do not assign a tag. Then disable key expiry for `weblog-rex` in the admin console, or it goes offline when the key expires (180 days by default). The login is stored in `/home/ops/.local/state/rex`; treat that directory like a private key.
+
+- [ ] **Step 4: Verify access and confinement**
+
+The workstation needs Tailscale, signed in as the same user, and the `rex` CLI. Replace `TAILNET`:
+
+```fish
+rex -S https://weblog-rex.TAILNET.ts.net whoami # expect: your Tailscale user; the first request may wait for the certificate
+rex hosts add weblog https://weblog-rex.TAILNET.ts.net
+rex -S weblog ls
+
+# TLS inside the tunnel. WireGuard itself is not post-quantum.
+openssl s_client -connect weblog-rex.TAILNET.ts.net:443 -servername weblog-rex.TAILNET.ts.net </dev/null 2>&1 | string match -r 'Negotiated TLS1.3 group: .*' # expect: X25519MLKEM768
+
+# Rex must not listen on a public TCP port:
+ssh ops@HOST 'sudo -n ss -tlnp' | string match '*rex*' # expect: no output
+ssh ops@HOST 'systemctl --user show rex.service -p MemoryMax -p TasksMax' # expect: 805306368 and 512
+```
+
+If you can, also open the address as a different tailnet user and expect a refusal. The UDP socket that Tailscale opens is expected; the Cloud Firewall blocks unsolicited traffic to it, and Tailscale falls back to its relays when no direct connection is possible.
+
+- [ ] **Step 5: Reboot and verify again**
+
+```fish
+ssh ops@HOST 'sudo -n systemctl reboot'
+# Once back, before any SSH login:
+rex -S weblog ls
+curl -fsS --connect-timeout 10 --max-time 30 https://webcodr.io/ -o /dev/null -w '%{http_code}\n' # expect: 200
+```
+
+A reboot ends the programs in Rex sessions, including the automatic one at 04:30 after kernel updates. Rex restores the layout with new shells.
+
+**Update Rex** (ends all sessions at the restart):
+
+```fish
+ssh ops@HOST 'sudo -n apt-get update && sudo -n apt-get install --only-upgrade rex'
+ssh ops@HOST 'systemctl --user daemon-reload && systemctl --user restart rex.service && rex server status'
+```
+
+**Turn Rex off** at any time without affecting the site, then delete the device in the Tailscale admin console:
+
+```fish
+ssh ops@HOST 'systemctl --user disable --now rex.socket rex.service'
+```
+
+---
+
+### Task 9: Update `AGENTS.md`
 
 **Files:**
 - Modify: `AGENTS.md`
 
 - [ ] **Step 1: Update the Deployment section**
 
-Document `/opt/weblog` (with `.env` pointing to `/srv/weblog/site` and `/var/lib/weblog/caddy/{data,config}`), key-only `ops` with `NOPASSWD` sudo, `deploy` with `/bin/dash` + `weblog-deploy-shell` (`rrsync -wo -munge` + `weblog-release`), Caddy running as `10001:10001` read-only, and applying infra changes via `git pull --ff-only && docker compose up -d --wait --force-recreate` as `ops` (`--force-recreate` is required: `git pull` replaces `Caddyfile`, and without it the running container keeps the old file). Note that OpenSSH comes from `trixie-backports` (pinned in `/etc/apt/preferences.d/openssh-backports`) because the `ops` key is `ssh-mldsa44-ed25519`, and that Docker major upgrades require editing `/etc/apt/preferences.d/docker-major`. Remove the old `~/projects/weblog/site`, fish remote shell, and path-migration notes.
+Document `/opt/weblog` (with `.env` pointing to `/srv/weblog/site` and `/var/lib/weblog/caddy/{data,config}`), key-only `ops` with `NOPASSWD` sudo, `deploy` with `/bin/dash` + `weblog-deploy-shell` (`rrsync -wo -munge` + `weblog-release`), Caddy running as `10001:10001` read-only, and applying infra changes via `git pull --ff-only && docker compose up -d --wait --force-recreate` as `ops` (`--force-recreate` is required: `git pull` replaces `Caddyfile`, and without it the running container keeps the old file). Note that OpenSSH comes from `trixie-backports` (pinned in `/etc/apt/preferences.d/openssh-backports`) because the `ops` key is `ssh-mldsa44-ed25519`, and that Docker major upgrades require editing `/etc/apt/preferences.d/docker-major`. Describe Rex: a user service of `ops`, reachable only as `weblog-rex` on the tailnet, configured in `server/rex-weblog.conf`, with manual updates. Rerun `server/install-rex.sh` after changing that file, then restart `rex.service`. Remove the old `~/projects/weblog/site`, fish remote shell, and path-migration notes.
 
 - [ ] **Step 2: Commit**
 
@@ -885,6 +1053,8 @@ git commit -m "docs: describe rebuilt production host and restricted deploy path
 - Public HTTPS works over IPv4, IPv6, and `--http3-only` (and negotiates `X25519MLKEM768`) before and after reboot.
 - `ip -6 route show default` is static (`via fe80::1`), not `proto ra`, and Caddy logs show no UDP buffer warnings.
 - `apt-cache policy docker-ce` shows the major-version pin at priority 990.
+- `rex -S weblog ls` works over the tailnet after a reboot without an SSH login, and `ss -tlnp` shows no TCP listener for Rex.
+- `apt-cache policy rex` shows priority 1001 for `pkgs.superlogical.com` and -1 for Debian's `rex`.
 - `systemctl status unattended-upgrades` is active and `/var/log/unattended-upgrades/` logs updates over the following week.
 - Recommended: external uptime monitor on both apex domains so a failed 04:30 automatic reboot is noticed.
 
@@ -892,6 +1062,8 @@ git commit -m "docs: describe rebuilt production host and restricted deploy path
 
 - **Docker `userns-remap` / Rootless Docker.** Dedicated non-root UID `10001:10001` + read-only rootfs + `cap_drop: ALL` covers the practical risk without disabling Docker 29's containerd image store or `subuid` volume management.
 - **Host `nftables`.** Hetzner Cloud Firewall filters inbound traffic before the VM and avoids Docker `iptables-nft` conflicts.
+- **Tailscale on the host (`tailscaled`) and SSH only over the tailnet.** Rex brings its own Tailscale node, and GitHub Actions still needs public SSH.
+- **Rex in Docker or as a separate unprivileged user.** Either would limit a stolen Tailscale account, but also make Rex useless for administering the host. Choose a user without `sudo` and `docker` instead if Rex is only meant for running programs or coding agents.
 - **Custom SSH `KexAlgorithms`.** OpenSSH 10 already prefers hybrid post-quantum KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) by default without risking lockout or runner breakage.
 - **ML-DSA for CI and TLS certificates.** The `ubuntu-24.04` runner's OpenSSH 9.6 cannot use ML-DSA keys. Let's Encrypt aims to offer post-quantum Merkle Tree Certificates [from early February 2027](https://letsencrypt.org/2026/12/03/crypto-algorithms), without a firm date. Revisit both once the runner image and Caddy support them.
 - **fail2ban / Caddy access logs / custom AppArmor profile.** SSH is key-only with `MaxAuthTries 3`, access logs aren't needed, and Docker's default AppArmor profile is active.
