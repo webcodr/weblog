@@ -8,7 +8,7 @@
 
 **Architecture:** The existing Hetzner VM (2 vCPU, 2 GB RAM) is reinstalled in place via Hetzner "Rebuild" so it keeps its IPv4/IPv6 addresses and Cloud Firewall attachment. Three Unix identities: `root` (console/rescue only), `ops` (admin, key-only, `NOPASSWD` sudo, owns `/opt/weblog`), and `deploy` (dash shell, forced SSH command only, owns `/srv/weblog/site`). Caddy runs in Docker CE as dedicated unprivileged UID/GID `10001:10001` (matching no host login user) on a read-only root filesystem, with `/var/lib/weblog/caddy/{data,config}` for ACME state. GitHub Actions rsyncs a release into `/srv/weblog/site/releases/` through `rrsync -wo -munge` and calls `weblog-release` to activate or roll back.
 
-**Tech Stack:** Debian 13 Trixie, Docker CE + Compose v2 plugin, Caddy 2.11 (alpine image, digest pinned), OpenSSH (Debian 13 defaults include hybrid PQ key exchange), `rrsync`, `unattended-upgrades`, Hetzner Cloud Firewall.
+**Tech Stack:** Debian 13 Trixie, Docker CE + Compose v2 plugin, Caddy 2.11 (alpine image, digest pinned), OpenSSH 10.6+ from `trixie-backports` (hybrid PQ key exchange and ML-DSA-44/Ed25519 keys), `rrsync`, `unattended-upgrades`, Hetzner Cloud Firewall.
 
 ---
 
@@ -20,6 +20,8 @@
 - **Docker pinned to its installed major version.** `unattended-upgrades` installs minor and patch releases only. `live-restore` covers patch upgrades, not major ones, so majors are a deliberate step after reading the release notes.
 - **Hetzner Cloud Firewall as the single firewall layer.** Inbound TCP 22, TCP 80, TCP 443, UDP 443, and ICMPv4/v6 are enforced before packets reach the VM. Dropping host `nftables` avoids `iptables-nft` conflicts with Docker.
 - **Forced SSH command for deploys.** `weblog-deploy-shell` restricts the `deploy` key to `rrsync -wo -munge` inside `/srv/weblog/site/releases` and four `weblog-release` subcommands (`prepare`, `activate`, `rollback`, `current`). Symlinks are munged on upload and rejected on activation/restore, and `/rsyncd-munged` does not exist in the container.
+- **OpenSSH from `trixie-backports`.** The admin key is `ssh-mldsa44-ed25519`, which needs OpenSSH 10.6; Debian 13 ships 10.0. Only the `openssh` source package is pinned to backports, and `unattended-upgrades` is told to update it. The trade-off is that backports are not covered by the Debian security team, so fixes can arrive later than in stable.
+- **No P-256 or Ed25519-only keys where there is a choice.** NIST deprecated curves below 384 bits on 2026-12-30 and disallows them after 2027 ([timeline](https://csrc.nist.gov/News/2026/accelerating-cryptographic-algorithm-transition)). These are US federal rules, followed here as good practice. The CI deploy key, the host key pinned in CI and the TLS certificates use P-384 as an interim step, because the `ubuntu-24.04` runner (OpenSSH 9.6) and public CAs cannot use ML-DSA yet. NIST deprecates P-384 after 2028.
 - **In-place rebuild with snapshot rollback.** A Hetzner snapshot taken right before rebuilding provides a ~2-minute rollback path, and keeping the IPs avoids any DNS change. Freezing `deploy_production.yml` in Task 0 lets all prep changes merge directly to `main` before the outage—no dual-branch juggling or detached HEAD.
 
 ## File Structure
@@ -76,6 +78,15 @@ ssh OLD_USER@HOST 'ls ~ /opt /srv /etc/cron.d 2>/dev/null; crontab -l 2>/dev/nul
 ```
 
 Anything beyond the weblog stack must be backed up now or consciously abandoned.
+
+- [ ] **Step 4: Check the SSH keys on the workstation**
+
+```fish
+ssh -V                                    # expect: OpenSSH 10.6 or newer
+ssh-keygen -lf ~/.ssh/id_mldsa44_ed25519.pub # expect: (MLDSA44-ED25519)
+```
+
+This key becomes the `ops` login. It cannot be used for the first `root` login: a fresh Debian 13 image runs OpenSSH 10.0, which does not know the key type. That login needs a classical key (Ed25519, ECDSA or RSA), see Task 5 Step 1.
 
 ---
 
@@ -144,6 +155,7 @@ networks:
 
 Notes:
 - `cap_add: NET_BIND_SERVICE` must stay even though Caddy runs as UID `10001`: the official image sets `cap_net_bind_service=+ep` on `/usr/bin/caddy`, and the kernel refuses to exec it (`operation not permitted`) if that capability is absent from the bounding set. With `no-new-privileges` and a non-root user, binding 80/443 works via Docker's `net.ipv4.ip_unprivileged_port_start=0`.
+- The TLS policy in `Caddyfile` (`curves` and `key_type p384`) is already on `main` and needs no change here.
 - UID/GID `10001:10001` does not overlap with `ops` (`1000`) or `deploy` (`1001`).
 
 - [ ] **Step 2: Append loopback health listener to `Caddyfile`**
@@ -413,8 +425,10 @@ Keep `permissions: {}`, pinned actions, `concurrency`, SSH key setup (`umask 077
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-ssh-keygen -l -f "${1:?usage: bootstrap.sh <ops-public-key-file>}" >/dev/null
-OPS_KEY=$(cat "$1")
+OPS_KEY_FILE=${1:?usage: bootstrap.sh <ops-public-key-file>}
+test -s "$OPS_KEY_FILE"
+# shellcheck disable=SC1091
+CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
 
 export DEBIAN_FRONTEND=noninteractive
 APT_OPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
@@ -424,12 +438,35 @@ apt-get "${APT_OPTS[@]}" full-upgrade
 # python3 is required by rrsync.
 apt-get "${APT_OPTS[@]}" install ca-certificates curl gnupg git rsync python3 unattended-upgrades sudo util-linux
 
+# --- OpenSSH from backports ---
+# ssh-mldsa44-ed25519 keys need OpenSSH 10.6; Debian 13 ships 10.0.
+# Skip the source if the image already has it: apt rejects conflicting Signed-By values.
+if ! apt-cache policy | grep "n=${CODENAME}-backports" >/dev/null; then
+  cat > /etc/apt/sources.list.d/weblog-backports.sources <<EOF
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: ${CODENAME}-backports
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+fi
+# Only openssh follows backports; everything else stays on stable.
+cat > /etc/apt/preferences.d/openssh-backports <<EOF
+Package: src:openssh
+Pin: release n=${CODENAME}-backports
+Pin-Priority: 990
+EOF
+apt-get update
+apt-get "${APT_OPTS[@]}" install openssh-server openssh-client openssh-sftp-server
+# Fails here, before any login change, if this OpenSSH cannot read the ops key.
+ssh-keygen -l -f "$OPS_KEY_FILE"
+OPS_KEY=$(cat "$OPS_KEY_FILE")
+
 # --- Docker CE ---
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 chmod a+r /etc/apt/keyrings/docker.asc
-# shellcheck disable=SC1091
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian ${CODENAME} stable" > /etc/apt/sources.list.d/docker.list
 apt-get update
 apt-get "${APT_OPTS[@]}" install docker-ce docker-ce-cli containerd.io docker-compose-plugin
 # Hold Docker to the installed major version (e.g. "5:29"). To upgrade a major,
@@ -471,8 +508,18 @@ install -m 0755 "$SCRIPT_DIR/weblog-release" /usr/local/bin/weblog-release
 install -m 0755 "$SCRIPT_DIR/weblog-deploy-shell" /usr/local/bin/weblog-deploy-shell
 
 # --- sshd ---
-# Debian 13 (OpenSSH 10) prefers hybrid post-quantum KEX by default.
+# OpenSSH 10 prefers hybrid post-quantum KEX by default.
+# Debian's own ECDSA host key is P-256, so create separate P-384 and ML-DSA keys.
+HOST_KEY_EC=/etc/ssh/ssh_host_ecdsa384_key
+HOST_KEY_PQ=/etc/ssh/ssh_host_mldsa44_ed25519_key
+[ -f "$HOST_KEY_EC" ] || ssh-keygen -q -t ecdsa -b 384 -N "" -f "$HOST_KEY_EC"
+[ -f "$HOST_KEY_PQ" ] || ssh-keygen -q -t mldsa44-ed25519 -N "" -f "$HOST_KEY_PQ"
+# HostKey lines replace the defaults. Ed25519 stays because the first root login
+# already recorded it; without it, that login's known_hosts entry would not match.
 cat > /etc/ssh/sshd_config.d/10-hardening.conf <<'EOF'
+HostKey /etc/ssh/ssh_host_mldsa44_ed25519_key
+HostKey /etc/ssh/ssh_host_ecdsa384_key
+HostKey /etc/ssh/ssh_host_ed25519_key
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -480,6 +527,7 @@ PubkeyAuthentication yes
 AllowUsers root ops deploy
 X11Forwarding no
 AllowAgentForwarding no
+PermitTunnel no
 MaxAuthTries 3
 LoginGraceTime 20
 ClientAliveInterval 300
@@ -491,16 +539,19 @@ Match User deploy
     AllowTcpForwarding no
     AllowAgentForwarding no
     X11Forwarding no
+    PermitTunnel no
     PermitTTY no
 EOF
 sshd -t
 systemctl reload ssh
 
 # --- automatic security updates ---
-# Keep the package's 50unattended-upgrades unmodified; append Docker here.
+# Keep the package's 50unattended-upgrades unmodified; append Docker and backports here
+# (the pin above limits backports to openssh).
 cat > /etc/apt/apt.conf.d/52weblog-unattended-upgrades <<'EOF'
 Unattended-Upgrade::Origins-Pattern {
     "origin=Docker,codename=${distro_codename}";
+    "origin=Debian Backports,codename=${distro_codename}-backports";
 };
 Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
@@ -545,16 +596,17 @@ echo "bootstrap complete"
 
 - [ ] **Step 3: Rehearse in a local Debian 13 VM**
 
-Bootstrap, the forced command and the non-root container must run together once before the outage. Use a throwaway Debian 13 VM with systemd (not a container) and root SSH access by key. Replace `VM` with its address. Never copy the production certificates to it.
+Bootstrap, the forced command and the non-root container must run together once before the outage. Use a throwaway Debian 13 VM with systemd (not a container) and root SSH access by a classical key (Ed25519, ECDSA or RSA; the VM starts with OpenSSH 10.0). Replace `VM` with its address. Never copy the production certificates to it.
 
 Bootstrap, then install the stack and a throwaway deploy key:
 
 ```fish
 ssh root@VM 'mkdir -p /root/weblog-bootstrap/server'
 scp -r server/. root@VM:/root/weblog-bootstrap/server/
-scp ~/.ssh/id_ed25519.pub root@VM:/tmp/weblog-ops.pub
+scp ~/.ssh/id_mldsa44_ed25519.pub root@VM:/tmp/weblog-ops.pub
 ssh root@VM 'bash /root/weblog-bootstrap/server/bootstrap.sh /tmp/weblog-ops.pub' # expect: "bootstrap complete"
-ssh -o BatchMode=yes ops@VM 'sudo -n true'
+ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/id_mldsa44_ed25519 ops@VM 'sudo -n true' # must work with the ML-DSA key alone
+ssh ops@VM 'dpkg-query -W openssh-server; sudo -n unattended-upgrade --dry-run --debug 2>&1 | grep -i backports' # expect: 10.6 or newer; only openssh taken from backports
 
 ssh ops@VM 'sudo -n install -d -o ops -g ops /opt/weblog'
 scp docker-compose.yml .env.example ops@VM:/opt/weblog/
@@ -563,7 +615,7 @@ begin; printf '{\n\tlocal_certs\n}\n\n'; cat Caddyfile; end | ssh ops@VM 'cat > 
 ssh ops@VM 'cp /opt/weblog/.env.example /opt/weblog/.env'
 
 mkdir -p -m 700 ~/weblog-rehearsal
-ssh-keygen -t ed25519 -f ~/weblog-rehearsal/key -C "weblog rehearsal" -N ""
+ssh-keygen -t ecdsa -b 384 -f ~/weblog-rehearsal/key -C "weblog rehearsal" -N ""
 printf 'restrict,command="/usr/local/bin/weblog-deploy-shell" %s\n' (cat ~/weblog-rehearsal/key.pub) | ssh ops@VM 'sudo -n install -m 600 -o deploy -g deploy /dev/stdin /home/deploy/.ssh/authorized_keys'
 ```
 
@@ -578,6 +630,13 @@ $deploy_ssh deploy@VM weblog-release current # expect: empty output, exit 0
 $deploy_ssh deploy@VM "weblog-release prepare .$rel.1.tmp"
 rsync -az --delete -e "$deploy_ssh" public/ "deploy@VM:.$rel.1.tmp/"
 $deploy_ssh deploy@VM "weblog-release activate .$rel.1.tmp $rel" # expect: "activated ..."
+```
+
+Check the key and host key with the OpenSSH 9.6 client that the `ubuntu-24.04` runner uses:
+
+```fish
+docker run --rm --network host -v ~/weblog-rehearsal/key:/key:ro ubuntu:24.04 sh -c 'apt-get update -qq && apt-get install -qq -y openssh-client >/dev/null 2>&1 && ssh -v -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o HostKeyAlgorithms=ecdsa-sha2-nistp384 -i /key deploy@VM weblog-release current 2>&1' | string match -r 'kex: algorithm:.*|kex: host key algorithm:.*|^releases/.*'
+# expect: an sntrup761x25519 key exchange, ecdsa-sha2-nistp384, and the active release
 ```
 
 Start Caddy, check it, reboot, and check again without starting anything by hand:
@@ -613,7 +672,7 @@ git push
 
 In the Hetzner console:
 1. Ensure the Cloud Firewall allows inbound TCP 22, TCP 80, TCP 443, UDP 443, and ICMP (IPv4 + IPv6); outbound unrestricted. Do not restrict TCP 22 to your workstation IP alone or GitHub-hosted runners will be blocked.
-2. Confirm you still have the private half of the SSH key originally attached when this server was created (Hetzner rebuilds reinject that key).
+2. Confirm you still have the private half of the SSH key originally attached when this server was created (Hetzner rebuilds reinject that key). It must be a classical key; `id_mldsa44_ed25519` does not work until `bootstrap.sh` has installed OpenSSH 10.6.
 3. Rerun Task 0 Step 2 so backups match what is currently served.
 4. Take a **Snapshot** of the server (your ~2-minute rollback path).
 5. **Server → Rebuild → Debian 13**. Wait ~2 minutes for it to come up.
@@ -626,14 +685,14 @@ From your workstation in fish:
 ```fish
 ssh root@HOST 'mkdir -p /root/weblog-bootstrap/server'
 scp -r server/. root@HOST:/root/weblog-bootstrap/server/
-scp ~/.ssh/id_ed25519.pub root@HOST:/tmp/weblog-ops.pub
+scp ~/.ssh/id_mldsa44_ed25519.pub root@HOST:/tmp/weblog-ops.pub
 ssh root@HOST 'bash /root/weblog-bootstrap/server/bootstrap.sh /tmp/weblog-ops.pub'
 ```
 
 Keep an interactive `root` session open until `ops` passes:
 
 ```fish
-ssh -o BatchMode=yes ops@HOST 'sudo -n true'
+ssh -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/id_mldsa44_ed25519 ops@HOST 'sudo -n true'
 # Stop here if this fails. Do not disable root login.
 
 printf 'PermitRootLogin no\n' | ssh ops@HOST 'sudo -n tee /etc/ssh/sshd_config.d/00-disable-root-login.conf >/dev/null'
@@ -664,7 +723,7 @@ Keep default permissions on `/opt/weblog` (`755`/`644`) so Caddy (`10001:10001`)
 From your workstation in fish:
 
 ```fish
-ssh-keygen -t ed25519 -f ~/.ssh/weblog_deploy -C "github-actions weblog deploy" -N ""
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/weblog_deploy -C "github-actions weblog deploy" -N ""
 set -l deploy_public_key (string collect < ~/.ssh/weblog_deploy.pub)
 printf 'restrict,command="/usr/local/bin/weblog-deploy-shell" %s\n' "$deploy_public_key" | ssh ops@HOST 'sudo -n install -m 600 -o deploy -g deploy /dev/stdin /home/deploy/.ssh/authorized_keys'
 
@@ -732,8 +791,11 @@ end
 
 for domain in webcodr.io webcodr.dev
     openssl s_client -connect $domain:443 -servername $domain -groups X25519MLKEM768 </dev/null 2>&1 | string match -r 'Negotiated TLS1.3 group: X25519MLKEM768'
+    openssl s_client -connect $domain:443 -servername $domain -groups secp384r1 </dev/null 2>&1 | string match -r 'Server public key is .*' # any match means the P-384 fallback works
 end
 ```
+
+The restored certificates may still show a 256-bit key. `key_type p384` applies to newly issued certificates, so expect 384 bit after the next renewal.
 
 - [ ] **Step 6: Reboot and re-verify (end of outage)**
 
@@ -757,7 +819,7 @@ Wait for Caddy to report healthy, then rerun Step 5. Verify `root` SSH is still 
 
 - `SSH_USERNAME`: `deploy`
 - `SSH_KEY`: private key `~/.ssh/weblog_deploy` from Task 6 Step 2
-- `SSH_KNOWN_HOSTS`: output of `ssh-keyscan -t ed25519 HOST` using the exact literal `HOST` value stored in `SSH_HOST` (compare against the fingerprint accepted in Task 5)
+- `SSH_KNOWN_HOSTS`: output of `ssh-keyscan -t ecdsa HOST` using the exact literal `HOST` value stored in `SSH_HOST`. It must be one `ecdsa-sha2-nistp384` line whose fingerprint (`ssh-keyscan -t ecdsa HOST | ssh-keygen -lf -`) matches `ssh ops@HOST 'ssh-keygen -lf /etc/ssh/ssh_host_ecdsa384_key.pub'`
 - `SSH_HOST`: unchanged
 
 Delete `~/weblog-migration/caddy_data` now.
@@ -800,7 +862,7 @@ Remove `~/weblog-migration` from your workstation now, and delete the Hetzner sn
 
 - [ ] **Step 1: Update the Deployment section**
 
-Document `/opt/weblog` (with `.env` pointing to `/srv/weblog/site` and `/var/lib/weblog/caddy/{data,config}`), key-only `ops` with `NOPASSWD` sudo, `deploy` with `/bin/dash` + `weblog-deploy-shell` (`rrsync -wo -munge` + `weblog-release`), Caddy running as `10001:10001` read-only, and applying infra changes via `git pull --ff-only && docker compose up -d --wait --force-recreate` as `ops` (`--force-recreate` is required: `git pull` replaces `Caddyfile`, and without it the running container keeps the old file). Note that Docker major upgrades require editing `/etc/apt/preferences.d/docker-major`. Remove the old `~/projects/weblog/site`, fish remote shell, and path-migration notes.
+Document `/opt/weblog` (with `.env` pointing to `/srv/weblog/site` and `/var/lib/weblog/caddy/{data,config}`), key-only `ops` with `NOPASSWD` sudo, `deploy` with `/bin/dash` + `weblog-deploy-shell` (`rrsync -wo -munge` + `weblog-release`), Caddy running as `10001:10001` read-only, and applying infra changes via `git pull --ff-only && docker compose up -d --wait --force-recreate` as `ops` (`--force-recreate` is required: `git pull` replaces `Caddyfile`, and without it the running container keeps the old file). Note that OpenSSH comes from `trixie-backports` (pinned in `/etc/apt/preferences.d/openssh-backports`) because the `ops` key is `ssh-mldsa44-ed25519`, and that Docker major upgrades require editing `/etc/apt/preferences.d/docker-major`. Remove the old `~/projects/weblog/site`, fish remote shell, and path-migration notes.
 
 - [ ] **Step 2: Commit**
 
@@ -817,6 +879,8 @@ git commit -m "docs: describe rebuilt production host and restricted deploy path
 - `ssh deploy@HOST id` is refused; `ssh deploy@HOST weblog-release current` succeeds.
 - `ssh root@HOST` is refused; `ssh ops@HOST 'sudo -n true'` succeeds before and after reboot.
 - `ssh -v ops@HOST true 2>&1 | string match '*kex: algorithm:*'` negotiates `mlkem768x25519-sha256` by default.
+- `ssh ops@HOST 'dpkg-query -W openssh-server'` shows 10.6 or newer, and `ops` logs in with the ML-DSA key.
+- After the first certificate renewal, both domains serve a 384-bit key.
 - Container healthcheck is healthy on loopback `:8080` (not published).
 - Public HTTPS works over IPv4, IPv6, and `--http3-only` (and negotiates `X25519MLKEM768`) before and after reboot.
 - `ip -6 route show default` is static (`via fe80::1`), not `proto ra`, and Caddy logs show no UDP buffer warnings.
@@ -828,5 +892,6 @@ git commit -m "docs: describe rebuilt production host and restricted deploy path
 
 - **Docker `userns-remap` / Rootless Docker.** Dedicated non-root UID `10001:10001` + read-only rootfs + `cap_drop: ALL` covers the practical risk without disabling Docker 29's containerd image store or `subuid` volume management.
 - **Host `nftables`.** Hetzner Cloud Firewall filters inbound traffic before the VM and avoids Docker `iptables-nft` conflicts.
-- **Custom SSH `KexAlgorithms`.** Debian 13 (OpenSSH 10) already prefers hybrid post-quantum KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) by default without risking lockout or runner breakage.
+- **Custom SSH `KexAlgorithms`.** OpenSSH 10 already prefers hybrid post-quantum KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) by default without risking lockout or runner breakage.
+- **ML-DSA for CI and TLS certificates.** The `ubuntu-24.04` runner's OpenSSH 9.6 cannot use ML-DSA keys. Let's Encrypt aims to offer post-quantum Merkle Tree Certificates [from early February 2027](https://letsencrypt.org/2026/12/03/crypto-algorithms), without a firm date. Revisit both once the runner image and Caddy support them.
 - **fail2ban / Caddy access logs / custom AppArmor profile.** SSH is key-only with `MaxAuthTries 3`, access logs aren't needed, and Docker's default AppArmor profile is active.
