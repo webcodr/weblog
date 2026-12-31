@@ -3,12 +3,15 @@
 	# so this removes the classic-only TLS 1.2 path. Very old clients
 	# (Android <= 9, legacy Java) can no longer connect.
 	# Hybrid post-quantum key exchange (X25519 + ML-KEM-768) for clients that
-	# support it, with classic fallbacks so older clients can still connect.
-	# The curves match Caddy's current defaults; writing them here keeps them
-	# in place even if those defaults change.
+	# support it. secp384r1 is the classic fallback; x25519 stays so clients
+	# without P-384 can still connect. secp256r1 is left out because NIST
+	# deprecated curves below 384 bits in December 2026.
+	# key_type applies to newly issued certificates, so existing P-256
+	# certificates are replaced at their next renewal.
 	tls {
 		protocols tls1.3
-		curves x25519mlkem768 x25519 secp256r1
+		curves x25519mlkem768 secp384r1 x25519
+		key_type p384
 	}
 }
 
